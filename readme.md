@@ -973,10 +973,12 @@ Mark LVIII/
 │   ├── overlays.py           # Setup, customise, memory, plugins, audio overlays
 │   ├── providers_panel.py    # ENGINE & PROVIDERS
 │   ├── metrics.py            # CPU / RAM / GPU / network readings
-│   └── spatial/              # Scene models, responsive layout and thread-safe stage state
+│   └── spatial/              # Domain graph plus presentation-oriented stage state
+│       ├── graph_models.py   # Typed domain nodes, directed relationships and graph snapshots
+│       ├── domain_graph.py   # Thread-safe graph, containment indexes, validation and serialization
 │       ├── geometry.py       # Rail sizing and pinned/autonomous stage transition rules
-│       ├── scene_models.py   # Validated elements, positions, dimensions and animation specs
-│       └── scene_manager.py  # Active scenes, element lifecycle, signals and layout persistence
+│       ├── scene_models.py   # Validated presentation elements, layout and animation specs
+│       └── scene_manager.py  # Active presentation scenes, lifecycle, signals and layout persistence
 ├── agents/                   # Background agents, one Markdown file each
 │   ├── general.md            # Everyday long work
 │   └── researcher.md         # Deep research (mode: research)
