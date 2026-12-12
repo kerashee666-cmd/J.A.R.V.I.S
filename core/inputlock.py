@@ -70,14 +70,22 @@ TONES = ("idle", "busy", "ok", "bad")
 
 # ── holding ──────────────────────────────────────────────────────────────────
 
-def hold(owner: str, title: str = "", line: str = "", fallback: bool = True) -> None:
-    """Take the lock for `owner` (again: only updates its texts)."""
+def hold(owner: str, title: str = "", line: str = "", fallback: bool = True,
+         keeps_camera: bool = False) -> None:
+    """Take the lock for `owner` (again: only updates its texts).
+
+    `keeps_camera` says this holder still needs the camera to do its job.
+    Face Lock does: it holds the assistant precisely so it can watch for the
+    owner to come back, and a lock that switched the camera off would be
+    holding the only key to its own release.
+    """
     owner = str(owner or "").strip()
     if not owner:
         raise ValueError("a hold needs an owner")
     with _lock:
         _holds[owner] = {"title": str(title or ""), "line": str(line or ""), "values": {},
-                         "tone": "idle", "fallback": bool(fallback), "n": _order[0]}
+                         "tone": "idle", "fallback": bool(fallback),
+                         "keeps_camera": bool(keeps_camera), "n": _order[0]}
         _order[0] += 1
     print(f"[Lock] held by {owner}", flush=True)
     _paint()
@@ -106,6 +114,17 @@ def holds(owner: str) -> bool:
     """Is `owner` holding it (a licence key may have let go for everyone)."""
     with _lock:
         return str(owner or "") in _holds
+
+
+def camera_needed() -> bool:
+    """Does any holder still need the camera? Face Lock does.
+
+    A lock normally means the computer is unattended, so the camera is let
+    go. A holder that is watching the camera to decide when to let go is the
+    one case where that would be a deadlock.
+    """
+    with _lock:
+        return any(h.get("keeps_camera") for h in _holds.values())
 
 
 def holder() -> Optional[str]:

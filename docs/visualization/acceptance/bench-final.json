@@ -1,0 +1,367 @@
+{
+  "machine": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "processor": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+    "python": "3.13.17",
+    "cpu": 4,
+    "ram_gb": 7.4
+  },
+  "when": "2026-12-10 13:20:32",
+  "cases": [
+    {
+      "key": "A",
+      "name": "Jet engine assembly",
+      "folder": "jet-engine",
+      "checks": [
+        {
+          "check": "parts",
+          "passed": true,
+          "detail": "9 parts, kinds: combustor, duct, pipe, rotor, shell"
+        },
+        {
+          "check": "hierarchy",
+          "passed": true,
+          "detail": "9 parts in a tree 2 deep, 9 top level"
+        },
+        {
+          "check": "explode",
+          "passed": true,
+          "detail": "the assembly came apart to 85%"
+        },
+        {
+          "check": "select",
+          "passed": true,
+          "detail": "the scene reports intake as the selected part"
+        },
+        {
+          "check": "isolate",
+          "passed": true,
+          "detail": "1 of 9 parts left showing: intake (the family is intake)"
+        },
+        {
+          "check": "quality",
+          "passed": true,
+          "detail": "the preset is now medium"
+        },
+        {
+          "check": "labels",
+          "passed": true,
+          "detail": "the labels can be switched on and off"
+        }
+      ],
+      "detail": {
+        "parts": 9,
+        "hierarchy_depth": 2,
+        "hierarchy_parts": 9,
+        "fps_in_page": 58.5,
+        "fps_delivered": 9.3,
+        "draw_calls": 184,
+        "triangles": 32562,
+        "geometries": 35,
+        "textures": 2,
+        "quality": "high",
+        "pixel_ratio": 1.88,
+        "picture": {
+          "width": 1440,
+          "height": 860,
+          "sharpness": 216.54,
+          "mean": 14.9
+        },
+        "picture_bytes": 65386,
+        "renderer": "ANGLE (AMD, AMD Radeon (TM) Graphics (0x000015E7) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "telemetry": 6,
+        "memory": {
+          "processes": 7,
+          "working_set_mb": 1001.0
+        }
+      },
+      "picture": "C:\\Users\\Keshav\\AppData\\Local\\Temp\\vis-shots\\case-A-jet-engine.jpg",
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "key": "B",
+      "name": "Car engine with moving pistons and crankshaft",
+      "folder": "car-engine",
+      "checks": [
+        {
+          "check": "parts",
+          "passed": true,
+          "detail": "20 parts, kinds: fastener, housing, piston, rod, rotor, valve"
+        },
+        {
+          "check": "hierarchy",
+          "passed": true,
+          "detail": "20 parts in a tree 3 deep, 3 top level"
+        },
+        {
+          "check": "kinematics",
+          "passed": true,
+          "detail": "the piston is at 1.6770 m, the mechanism puts it at 1.6797 m (0.0027 m out)"
+        },
+        {
+          "check": "params",
+          "passed": true,
+          "detail": "idle moved from 850 to 851"
+        },
+        {
+          "check": "pause",
+          "passed": true,
+          "detail": "3 readings all held still"
+        },
+        {
+          "check": "select",
+          "passed": true,
+          "detail": "the scene reports crankshaft as the selected part"
+        },
+        {
+          "check": "isolate",
+          "passed": true,
+          "detail": "1 of 20 parts left showing: crankshaft (the family is crankshaft)"
+        }
+      ],
+      "detail": {
+        "parts": 20,
+        "hierarchy_depth": 3,
+        "hierarchy_parts": 20,
+        "fps_in_page": 36.9,
+        "fps_delivered": 18.8,
+        "draw_calls": 117,
+        "triangles": 30602,
+        "geometries": 117,
+        "textures": 2,
+        "quality": "high",
+        "pixel_ratio": 1.88,
+        "picture": {
+          "width": 1440,
+          "height": 860,
+          "sharpness": 366.65,
+          "mean": 24.0
+        },
+        "picture_bytes": 68645,
+        "renderer": "ANGLE (AMD, AMD Radeon (TM) Graphics (0x000015E7) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "telemetry": 6,
+        "memory": {
+          "processes": 7,
+          "working_set_mb": 957.4
+        }
+      },
+      "picture": "C:\\Users\\Keshav\\AppData\\Local\\Temp\\vis-shots\\case-B-car-engine.jpg",
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "key": "C",
+      "name": "Exploded mechanical assembly",
+      "folder": "exploded-assembly",
+      "checks": [
+        {
+          "check": "parts",
+          "passed": true,
+          "detail": "11 parts, kinds: bearing, fastener, gear, housing, shaft"
+        },
+        {
+          "check": "hierarchy",
+          "passed": true,
+          "detail": "11 parts in a tree 3 deep, 4 top level"
+        },
+        {
+          "check": "explode",
+          "passed": true,
+          "detail": "the assembly came apart to 85%"
+        },
+        {
+          "check": "select",
+          "passed": true,
+          "detail": "the scene reports input-shaft as the selected part"
+        },
+        {
+          "check": "isolate",
+          "passed": true,
+          "detail": "2 of 11 parts left showing: input-shaft, pinion-input (the family is input-shaft, pinion-input)"
+        }
+      ],
+      "detail": {
+        "parts": 11,
+        "hierarchy_depth": 3,
+        "hierarchy_parts": 11,
+        "fps_in_page": 48.1,
+        "fps_delivered": 23.7,
+        "draw_calls": 42,
+        "triangles": 25424,
+        "geometries": 40,
+        "textures": 5,
+        "quality": "medium",
+        "pixel_ratio": 1,
+        "picture": {
+          "width": 1440,
+          "height": 860,
+          "sharpness": 709.71,
+          "mean": 22.5
+        },
+        "picture_bytes": 103373,
+        "renderer": "ANGLE (AMD, AMD Radeon (TM) Graphics (0x000015E7) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "telemetry": 7,
+        "memory": {
+          "processes": 7,
+          "working_set_mb": 578.2
+        }
+      },
+      "picture": "C:\\Users\\Keshav\\AppData\\Local\\Temp\\vis-shots\\case-C-exploded-assembly.jpg",
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "key": "D",
+      "name": "Sectional, cutaway model",
+      "folder": "cutaway-model",
+      "checks": [
+        {
+          "check": "parts",
+          "passed": true,
+          "detail": "14 parts, kinds: bearing, housing, piston, plate, rotor, shaft"
+        },
+        {
+          "check": "hierarchy",
+          "passed": true,
+          "detail": "14 parts in a tree 3 deep, 3 top level"
+        },
+        {
+          "check": "section",
+          "passed": true,
+          "detail": "the cutting plane is on"
+        },
+        {
+          "check": "select",
+          "passed": true,
+          "detail": "the scene reports housing as the selected part"
+        },
+        {
+          "check": "isolate",
+          "passed": true,
+          "detail": "1 of 14 parts left showing: housing (the family is housing)"
+        }
+      ],
+      "detail": {
+        "parts": 14,
+        "hierarchy_depth": 3,
+        "hierarchy_parts": 14,
+        "fps_in_page": 32.8,
+        "fps_delivered": 15.4,
+        "draw_calls": 85,
+        "triangles": 40170,
+        "geometries": 84,
+        "textures": 4,
+        "quality": "high",
+        "pixel_ratio": 1.88,
+        "picture": {
+          "width": 1440,
+          "height": 860,
+          "sharpness": 799.77,
+          "mean": 54.4
+        },
+        "picture_bytes": 82875,
+        "renderer": "ANGLE (AMD, AMD Radeon (TM) Graphics (0x000015E7) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "telemetry": 8,
+        "memory": {
+          "processes": 7,
+          "working_set_mb": 962.1
+        }
+      },
+      "picture": "C:\\Users\\Keshav\\AppData\\Local\\Temp\\vis-shots\\case-D-cutaway-model.jpg",
+      "page_errors": [],
+      "passed": true
+    },
+    {
+      "key": "E",
+      "name": "Mathematical and physics visualisation",
+      "folder": "physics-visualisation",
+      "checks": [
+        {
+          "check": "parts",
+          "passed": true,
+          "detail": "12 parts, kinds: damper, force, ground, housing, instrument, mass, rod, spring"
+        },
+        {
+          "check": "hierarchy",
+          "passed": true,
+          "detail": "12 parts in a tree 2 deep, 12 top level"
+        },
+        {
+          "check": "physics",
+          "passed": true,
+          "detail": "the run reached 52.0 mm, the closed form says 52.0 mm (0% apart)"
+        },
+        {
+          "check": "params",
+          "passed": true,
+          "detail": "damping moved from 1.6 to 2.6"
+        },
+        {
+          "check": "pause",
+          "passed": true,
+          "detail": "6 readings all held still"
+        }
+      ],
+      "detail": {
+        "parts": 12,
+        "hierarchy_depth": 2,
+        "hierarchy_parts": 12,
+        "fps_in_page": 38.1,
+        "fps_delivered": 19.1,
+        "draw_calls": 17,
+        "triangles": 4368,
+        "geometries": 16,
+        "textures": 4,
+        "quality": "high",
+        "pixel_ratio": 1.88,
+        "picture": {
+          "width": 1440,
+          "height": 860,
+          "sharpness": 620.06,
+          "mean": 33.2
+        },
+        "picture_bytes": 65956,
+        "renderer": "ANGLE (AMD, AMD Radeon (TM) Graphics (0x000015E7) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "telemetry": 9,
+        "memory": {
+          "processes": 7,
+          "working_set_mb": 837.9
+        }
+      },
+      "picture": "C:\\Users\\Keshav\\AppData\\Local\\Temp\\vis-shots\\case-E-physics-visualisation.jpg",
+      "page_errors": [],
+      "passed": true
+    }
+  ],
+  "comparison": {
+    "rows": [
+      {
+        "version": "V1",
+        "parts": 3,
+        "hierarchy_depth": 1,
+        "triangles": null,
+        "draw_calls": null,
+        "fps_in_page": null,
+        "fps_delivered": 27.8,
+        "sharpness": 20.97,
+        "picture_bytes": 10349,
+        "memory_mb": 522.8,
+        "page_errors": 0
+      },
+      {
+        "version": "V2",
+        "parts": 20,
+        "hierarchy_depth": 3,
+        "triangles": 30602,
+        "draw_calls": 117,
+        "fps_in_page": 35.3,
+        "fps_delivered": 16.8,
+        "sharpness": 364.44,
+        "picture_bytes": 67986,
+        "memory_mb": 947.4,
+        "page_errors": 0
+      }
+    ]
+  }
+}

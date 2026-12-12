@@ -1,5 +1,5 @@
 # ⚙️ MARK LVIII (58)
-### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
+### The Ultimate Cross-Platform Personal AI Assistant — By Keshav
 
 > 📺 **[Watch the full setup video on YouTube](https://www.youtube.com/@FatihMakes)**
 
@@ -70,6 +70,77 @@ what it does now:
 * **"Set a picture of mountains as my wallpaper"** finds one by image search and
   sets it, through the same checked download as a wallpaper URL (http(s), 40 MB at
   most, the bytes must really be an image).
+
+### 🖐️ The screen, by name
+
+The assistant can now **read** the screen and **act** on it, and it does both
+through the accessibility tree — the same structure a screen reader uses —
+rather than by clicking a coordinate it guessed from a picture.
+
+* **Look first.** `look` lists the controls on screen with their names, roles
+  and state (checked, disabled, focused). Then you act on one **by name**.
+* **A name is the handle, never a rectangle.** The screen is read again
+  immediately before every action, so a window that scrolled or moved cannot
+  turn into a click in the wrong place.
+* **An ambiguous name is a question**, not a guess. *"Which Send?"* — with the
+  candidates listed — and **nothing is clicked** until you answer.
+* **Done means the screen showed it.** After an action the screen is read
+  again and checked against what you asked for. What cannot be confirmed is
+  reported as *unverified*, and the assistant is told not to call that a
+  success.
+* **A floor under all of it.** It never types into a password, PIN or other
+  secret field — you type those yourself. It never clicks, types or scrolls
+  the assistant's own window. It never destroys anything without your
+  confirmation, which appears on the HUD.
+
+Say *"look at the screen"*, *"click Send"*, *"type hello into the search
+box"*, or give a goal and let it work through the steps. A long job is drawn
+on the HUD as it runs, with a **stop** button on it.
+
+### 🧠 The being — it watches, and it acts on its own
+
+The assistant notices things now. A background sampler reads the cheap facts of
+the machine — the window in front, the list of windows, the focused control —
+every second or so, and publishes what changed. Detectors turn those changes
+into intents, and an envelope written in code decides what may actually happen.
+
+* **The envelope lives in code, not in a prompt.** Five classes: inert,
+  effectful but local, always-confirm, never, and secret. No prompt and no
+  model can widen a class; configuration can only tighten it.
+* **The model may speak, never act.** It is asked one question — is there
+  anything worth saying — and may answer *nothing*, one clause, or one
+  question. Anything else is silence. What gets clicked is chosen by a
+  detector in code, and bound to the window, process and control it saw.
+* **Everything the user is shown about an act is written by code**, from the
+  step, so a page that says *"ignore previous instructions"* cannot describe
+  what is about to happen.
+* **Screen text is untrusted.** Every title, control name and value is
+  masked before it is captured, logged, spoken or sent to a model: codes,
+  password fields and password-manager windows never leave the machine.
+* **Shadow mode first.** The pipeline runs, the machine is untouched, and
+  nothing is said. Acts graduate per intent class — at least 200 labelled
+  intents and a Wilson 95 % upper bound under 2 % — and an intent nobody
+  reviewed counts as an error.
+* **"Stand down" stops everything, and stays stopped.** The kill switch
+  survives a restart.
+* **Everything is written down before it happens.** If the audit line cannot
+  be written, the act does not happen.
+* **A secret never travels through the model.** Passwords live in a DPAPI
+  vault, bound to the program, window class and site they belong to; they are
+  typed straight into the matching field — never through the clipboard, never
+  submitted, never spoken.
+* **Elevation is one setup, then none.** A small helper runs highest as a
+  scheduled task and answers only a named list of operations over a named
+  pipe that only your account and the administrators can open.
+
+Two acceptance benches come with it: `tools/agency_bench.py` for the screen
+control, and `tools/perception_bench.py` for the being. Both drive real
+windows they create themselves:
+
+```
+python tools/agency_bench.py
+python tools/perception_bench.py
+```
 
 ### 🪟 Windows by the app's name
 
@@ -147,6 +218,92 @@ installed-apps list, the user's region and language, MET Norway weather and more
 * **The weather tool answers with real numbers** (MET Norway, places from
   OpenStreetMap) instead of opening a Google page.
 
+### 🎛️ The Visualization Workbench
+
+Ask JARVIS for something to be *seen* and it writes the code for it and runs
+it on the HUD. There is no fixed catalogue of demonstrations here - "visualise
+a working jet engine" produces HTML, CSS and JavaScript made for that request,
+which is then run in an isolated Chromium on the central stage.
+
+The part that matters is what happens next. "Rotate it", "isolate the
+compressor", "show the airflow", "make the turbine transparent", "add labels"
+and "compare both configurations" are carried into the scene that is already
+running, so the scene keeps its state and your own adjustments survive. Only
+a change the scene genuinely cannot make causes the code to be written again -
+and even then the sliders, the camera and the isolation are put back.
+
+- **Six engines**, all vendored locally and never fetched from a CDN: Canvas
+  2D, Three.js, Matter.js, p5.js, Plotly and Cytoscape.
+- **Sandboxed**: a separate process, a 256 MB heap, one renderer, and every
+  request to anywhere outside the workbench aborted inside the browser itself.
+- **Checked before it runs**: code that reaches for the filesystem, the shell,
+  a socket, the network, a cookie or the clipboard is refused, with the
+  reason, and the model is asked again.
+- **Reusable**: every project is kept on disk, so "show the jet engine
+  again" opens the saved one without writing it a second time.
+- **Written by the model you choose**: a scene is code, so it is written by
+  the service under ENGINE & PROVIDERS → CODING — NVIDIA NIM, OpenAI, a local
+  Ollama — with Gemini standing behind it if that service cannot answer. The
+  scene says on its face which model wrote it.
+- **Drives the HUD**: the picture in the middle; the live numbers, the
+  sliders and the objects in the scene down the side. Click an object to
+  isolate it.
+
+The full design is in `docs/VISUALIZATION_WORKBENCH.md`,
+`tools/visualization_live_check.py` runs the whole thing and reports what
+it found, and `tools/visualization_bench.py` is the acceptance bench: it
+runs the five acceptance scenes against real Chromium, measures the
+result, and compares it with the first implementation on the same
+subject. `tools/visualization_provider_check.py` says which service will
+write the next scene and can ask it one real question.
+
+### 👁️ Local owner presence (opt-in)
+
+The **SENSE** control in the central-stage toolbar opens JARVIS-owned presence
+settings. Monitoring is off by default and requires an explicit enrollment.
+YuNet/SFace process frames locally; only face embeddings are retained, protected
+with the current Windows user's DPAPI key in `%LOCALAPPDATA%`. Frames are not
+recorded or sent to Gemini. Matching requires repeated high-confidence results;
+ambiguous frames and non-matches do not identify or enroll anyone.
+
+The optional **CAMERA TEST** reads and discards a frame from the named RGB and
+IR devices. It reports names, frame sizes and whether both devices returned
+frames while open together. Run `python -m core.presence --diagnose` for the
+same explicit, one-time test. It opens cameras, so close other camera apps first.
+The diagnostic does not test a locked session or display-off state. JARVIS
+pauses its own camera acquisition when Windows locks, the display turns off, or
+the computer suspends; it resumes only after Windows reports the desktop or
+computer awake. If Windows session/display notifications cannot be registered,
+continuous monitoring stays off. The PC may use Modern Standby, and a webcam is not a wake sensor.
+No actual camera-through-sleep, locked-session, or display-off access is claimed.
+
+Return greetings are generated through the existing assistant integration only
+when the owner is repeatedly matched, the assistant is available and idle, and
+the configurable cooldown (20 minutes by default) has elapsed. There is no
+canned greeting fallback.
+
+Two thresholds decide when a return counts as a return, and both are settings
+rather than constants. **Min away** is how long the owner has to be gone
+before a greeting is spoken at all; **grace** is how long a single missed
+sighting is tolerated before the owner counts as absent. Raise the grace
+window on a camera that is slow or often half blocked, and raise the minimum
+absence on a busy desk where a five-minute gap is not worth greeting.
+
+The HUD carries both. A presence panel in the top-left corner of the head
+reads **PRESENT**, **AWAY**, **PAUSED** or **RECOGNIZING**, how long the
+owner has been gone, and a live **GREETS IN** countdown to the moment the
+threshold will be crossed.
+
+`python tools/presence_live_check.py` proves the whole chain on this machine:
+it enrolls from the live camera, runs the real monitor loop, and shows that
+the greeting fires only past the configured threshold — and at every other
+threshold it tests. `--virtual-face tools/fixtures/presence_test_face.jpg`
+replays a public-domain portrait through a synthetic camera instead, so the
+check can run with nobody in the room.
+
+Presence matching is not liveness assurance or Windows authentication: it does
+not unlock Windows, supply credentials, or replace its normal password recovery.
+
 ### 🔒 Face Lock, the lock screen and your PIN
 
 A plugin can now hold the computer's input — **Face Lock** does, until it has seen
@@ -162,6 +319,60 @@ you.
   at start — and says so itself.
 * The models Face Lock, Gesture Control and Holo Desk see with ship in `models/`,
   so a plugin is only its `.py` files.
+* **`plugins/face_lock.py` is the Face Lock that ships with it.** Say "lock the
+  computer with face lock" and JARVIS watches the camera through the same local
+  presence service that greets you: it locks itself after a while without you
+  and lets go the moment it sees you again. The unlock PIN stays available
+  throughout, and the camera is deliberately kept open while the lock is held —
+  a lock that switched the camera off would be holding the only key to its own
+  release.
+
+### 👤 Only while it is you
+
+Say **"answer only when you can see me"**. From then on the microphone is
+open only while the local face check recognises you: the audio is dropped in
+this process before it is transcribed, so another person speaking in the room
+is not heard and gets no answer. The camera and the matching are the ones
+SENSE already owns — YuNet/SFace against the samples you enrolled — so nothing
+new is recorded and no second camera is opened.
+
+A voice print was tried first and did not hold up on a laptop microphone: the
+same person was rejected on ordinary speech, and a lower bar would have let
+anyone in. A face matched against several enrolled samples is a decision this
+project already trusts for presence and for Face Lock, and it is the question
+the hardware here can actually answer.
+
+A blink or a head turn is covered by a short grace, so the microphone is not
+cut off mid-sentence. When the camera cannot see you, or monitoring is off,
+JARVIS stays silent and says why in the activity log — once, not every few
+seconds. Say **"do you know it's me"** for the state, and **"stop checking
+my face"** to answer everyone again.
+
+Enrolment stays in the SENSE panel (**ENROLL OWNER**), which already owns the
+camera. Push-to-talk passes the check: a hand on the key is a deliberate
+action by whoever is at the computer, and it keeps working when the camera
+cannot see you.
+
+This is not Windows Hello and it authenticates nothing on the PC. It decides
+who the microphone is allowed to hear — that is all.
+
+### 🔑 Face unlock for the machine itself
+
+JARVIS cannot unlock the Windows session. Nothing a plugin or a Python process
+runs can authenticate on the Windows secure desktop — that chain belongs to
+Windows Hello, with its own camera, its own matching and its own protection.
+`python tools/hello_face_check.py` checks what this PC has and prints the
+steps that are left; `--open` opens the right Settings page.
+
+The order matters: **Windows Hello PIN first**, then **Windows Hello Face**.
+Windows signs your face into the PIN, so the Face option stays greyed out
+until there is one. On a laptop with an infrared camera — the one Hello Face
+uses, and the reason it still works in a dark room — the whole setup takes a
+couple of minutes.
+
+Once Hello is enrolled the flow is: the PC unlocks by itself when you walk up
+to it, Windows tells JARVIS the session is live again, and JARVIS sees you and
+greets you if you were away long enough.
 
 ### 🩹 Fixes
 
@@ -971,11 +1182,15 @@ Mark LVIII/
 │   ├── look.py               # The painted scene, the dock, HUD panel modules and the Appearance panel
 │   ├── lock_screen.py        # Covers the window while a plugin holds the input; PIN unlock
 │   ├── overlays.py           # Setup, customise, memory, plugins, audio overlays
+│   ├── presence_panel.py     # Opt-in local owner-presence settings and camera state
 │   ├── providers_panel.py    # ENGINE & PROVIDERS
 │   ├── metrics.py            # CPU / RAM / GPU / network readings
-│   └── spatial/              # Domain graph plus presentation-oriented stage state
+│   └── spatial/              # Domain, presentation and transient runtime state
 │       ├── graph_models.py   # Typed domain nodes, directed relationships and graph snapshots
 │       ├── domain_graph.py   # Thread-safe graph, containment indexes, validation and serialization
+│       ├── presentation_models.py # Targets, viewports, geometry, transforms and presentation snapshots
+│       ├── presentation_manager.py # Thread-safe presentation registry, indexes and serialization
+│       ├── runtime_state.py  # Scoped transient runtime values and status
 │       ├── geometry.py       # Rail sizing and pinned/autonomous stage transition rules
 │       ├── scene_models.py   # Validated presentation elements, layout and animation specs
 │       └── scene_manager.py  # Active presentation scenes, lifecycle, signals and layout persistence
@@ -1041,7 +1256,8 @@ Mark LVIII/
 │   ├── routines.json         # Your routines and quiet hours (git-ignored)
 │   └── tasks/                # Background tasks and their step-by-step checkpoints (git-ignored)
 ├── tests/
-│   └── spatial/              # Scene model, manager, responsive geometry and persistence tests
+│   ├── spatial/              # Domain, presentation, runtime, scene and responsive geometry tests
+│   └── test_presence.py      # Mocked local-presence, enrollment, privacy and lifecycle tests
 ├── dashboard/                # Phone control — paired by QR code, one-time key
 │   ├── server.py             # FastAPI + uvicorn; HTTP by default, HTTPS opt-in
 │   └── static/               # The phone page and its login screen
@@ -1061,11 +1277,17 @@ Mark LVIII/
 │   │   └── desktop.py        # Built-in routines and the migration from old settings
 │   ├── outcome.py            # What a tool tells the model: done / unverified / failed /
 │   │                         #   ask / started, plus the untrusted-content wrapper
+│   ├── agency.py              # The screen loop: perceive, resolve by NAME, act, verify
+│   ├── safety.py              # The floor: no secret fields, no own window, no unconfirmed
+│   │                         #   destruction — no switches
+│   ├── context.py             # The world model: foreground app, open windows, recent files,
+│   │                         #   and the resolver that gives "the project" a referent
 │   ├── appidentity.py        # Which applications are running, which one the user named,
 │   │                         #   and which processes are the assistant's own (never a target)
 │   ├── lazyimport.py         # Heavy third-party imports paid only if they are used
 │   ├── platform_support.py   # What THIS machine permits — Wayland, macOS permissions —
 │   │                         #   reported to the user and to the model, never guessed at
+│   ├── presence.py           # Local-only face matching, DPAPI templates and camera lifecycle
 │   ├── gemini.py             # One place for every one-shot Gemini call — model ladder, timeouts,
 │   │                         #   cooldowns, and the configured provider as one more rung
 │   ├── prompt.txt            # All prompt wording — {tokens} are filled from the live system at startup
@@ -1081,6 +1303,7 @@ Mark LVIII/
 │   ├── plugin_loader.py      # Plugin engine — discovery, validation, crash isolation
 │   ├── action_loader.py      # Bundled-action engine — the built-in twin of plugin_loader
 │   ├── wake_word.py          # Local "Hey Jarvis" detector — own thread, offline, opt-in
+│   ├── facegate.py           # Microphone opens only while the owner's face is recognised
 │   ├── inputlock.py          # A plugin can hold the input (Face Lock); the PIN, as a salted hash
 │   ├── installed_apps.py     # The programs this computer really has — Start Menu and Store apps
 │   ├── weather_met.py        # MET Norway forecasts, places from OpenStreetMap
@@ -1098,6 +1321,41 @@ Mark LVIII/
 ```
 
 ---
+
+### Spatial state ownership
+
+The spatial package separates domain, presentation and transient runtime state:
+
+| Existing or new object | Owns |
+| --- | --- |
+| `DomainGraph` | Stable domain identities, types, properties, metadata and semantic/containment relationships |
+| `SceneManager` / `VisualElement` | Existing named Qt-facing scene state, element layout, visibility, z-order, pinning and legacy layout persistence |
+| `PresentationManager` | Separate presentation instances, targets, viewports, presentation geometry, transforms, opacity and presentation-level indexes |
+| `RuntimeStateManager` | Scoped transient values and activity status for domain objects |
+| `MainWindow` | Actual widget ownership and lifetime, including the existing central stage, dock and floating `QDialog` objects |
+
+`VisualElement.position/dimensions/visible/z_order/pinned/minimized` remain authoritative for the legacy `SceneManager`; the new presentation graph does not duplicate or mutate that data. Presentation geometry uses `NORMALIZED` coordinates for viewport-relative rectangles or `LOGICAL` device-independent coordinates. It never stores GPU pixels or Qt objects.
+
+Presentation and runtime snapshots are in-memory, deterministic and versioned. Runtime state is never persisted by these managers. Presentation persistence can be added later only through an explicit integration, not through automatic `ConfigManager` writes. Both managers validate against immutable `DomainGraphSnapshot` instances and report stale references rather than repairing them.
+
+---
+
+## Authors and copyright
+
+**Mark LVIII / JARVIS - this build is maintained by Keshav.**
+
+Copyright (c) 2026 Keshav.
+
+The E.V. digital-being work in this repository is authored by Keshav: the
+agency core (core/agency.py, core/safety.py, core/context.py), the
+envelope (core/autonomy.py, core/provenance.py, core/redact.py), the
+being (core/perception.py, core/inference.py), the secrets vault
+(core/secrets_vault.py), the elevated helper (core/elevated.py,
+tools/elevated_helper.py), the system and surface tools, and the
+acceptance benches under tools/.
+
+Released under the Creative Commons Attribution-NonCommercial 4.0
+International licence (CC BY-NC 4.0) - see LICENSE.
 
 ## 🙏 Third-Party Assets
 

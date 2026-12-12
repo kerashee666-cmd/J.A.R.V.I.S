@@ -17,6 +17,8 @@ paragraph can add one.
     The instructions, in plain words.
 
 `mode` is optional. Left out, the agent works in one open loop until it is done.
+`operator` grants the screen tool (core/tasks/tools.py), so the agent can
+    drive the machine rather than only read about it.
 `research` runs it through the research method instead (core/tasks/research.py):
 a plan, an investigation per sub-question with quotes checked against the pages
 read, a review for gaps, and a report written only from what was recorded.
@@ -32,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
-MODES = ("", "agent", "research")
+MODES = ("", "agent", "research", "operator")
 
 
 @dataclass

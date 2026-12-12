@@ -217,6 +217,33 @@ class JarvisUI:
         except Exception:
             pass
 
+    @property
+    def on_presence_action(self):
+        return self._win.on_presence_action
+
+    @on_presence_action.setter
+    def on_presence_action(self, callback):
+        self._win.on_presence_action = callback
+
+    @property
+    def on_presence_system_event(self):
+        return self._win.on_presence_system_event
+
+    @on_presence_system_event.setter
+    def on_presence_system_event(self, callback):
+        self._win.on_presence_system_event = callback
+
+    def set_presence_status(self, event: dict) -> None:
+        """Thread-safe local presence status update for the HUD."""
+        self._win.set_presence_status(event)
+
+    @property
+    def presence_notifications_available(self) -> bool:
+        return bool(self._win._presence_notifications_available)
+
+    def set_presence_settings(self, settings: dict) -> None:
+        self._win.set_presence_settings(settings)
+
     def glance(self, dx: float, dy: float, hold: float = 1.1) -> None:
         """Ask the avatar to look somewhere for a moment (see HoloAvatar.glance)."""
         try:
@@ -266,9 +293,30 @@ class JarvisUI:
         """Thread-safe: display content in the panel below the HUD."""
         self._win._content_sig.emit(title[:48], text[:4000])
 
+    def show_visualization(self, title: str = "", project_id: str = "") -> None:
+        """Thread-safe: show a generated visualization on the central stage.
+
+        The workbench has already started the browser and the page; this
+        only tells the window to put it on screen.
+        """
+        self._win._vis_open_sig.emit(str(title or "")[:80],
+                                     str(project_id or "")[:64])
+
     def show_code_job(self, job: dict) -> None:
         """Thread-safe: draw the coding agent's live progress in the panel."""
         self._win._codejob_sig.emit(dict(job))
+
+    def show_attention(self, text: str) -> None:
+        """Thread-safe: show what the being is noticing, in the status strip."""
+        self._win._attention_sig.emit(str(text or "")[:60])
+
+    def show_plan(self, plan: dict) -> None:
+        """Thread-safe: draw the screen plan in flight, with its progress.
+
+        The snapshot is a copy taken by core/agency.py, so the Qt thread
+        never reads anything a worker thread is still changing.
+        """
+        self._win._plan_sig.emit(dict(plan or {}))
 
     def show_quiz(self, topic: str, questions, grade=None) -> None:
         """Thread-safe: put an interactive quiz on the board.

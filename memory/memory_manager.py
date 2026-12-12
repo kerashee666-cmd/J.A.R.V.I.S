@@ -147,10 +147,25 @@ def _recursive_update(target: dict, updates: dict) -> bool:
             if _recursive_update(target[key], value):
                 changed = True
         else:
-            new_val  = _truncate_value(str(value["value"] if isinstance(value, dict) else value))
-            entry    = {"value": new_val, "updated": datetime.now().strftime("%Y-%m-%d")}
+            new_val = _truncate_value(
+                str(value["value"] if isinstance(value, dict) else value)
+            )
             existing = target.get(key, {})
-            if not isinstance(existing, dict) or existing.get("value") != new_val:
+            entry = (
+                dict(existing)
+                if isinstance(existing, dict)
+                else {}
+            )
+            entry["value"] = new_val
+            entry["updated"] = datetime.now().strftime("%Y-%m-%d")
+            if isinstance(value, dict):
+                for metadata_key in (
+                    "provenance", "confidence", "source", "sources",
+                    "memory_type", "obsidian_note", "contradicts",
+                ):
+                    if metadata_key in value:
+                        entry[metadata_key] = value[metadata_key]
+            if existing != entry:
                 target[key] = entry
                 changed = True
     return changed

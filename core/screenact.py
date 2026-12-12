@@ -1111,6 +1111,61 @@ def type_text(text: str, *, target: Optional[Target] = None,
                detail=f"typed {shown!r} ({len(text)} chars, {how})")
 
 
+def type_unicode(text: str, *, target: Optional[Target] = None,
+                  clear_first: bool = False) -> Act:
+    """Type characters as characters — never as keys, never through the clipboard.
+
+    THIS IS THE VAULT'S PATH. core/secrets_vault.py calls it after it has
+    checked that the secret belongs to the target in front. Two things are
+    therefore deliberately different from type_text():
+
+      * it does NOT refuse a field the platform marks as secret. The vault
+        has already decided that this secret belongs in this field, and a
+        password box is the only place a password belongs;
+      * it has NO clipboard fallback and NO key-press fallback. A secret
+        would otherwise land in the clipboard, where it would sit in the
+        clipboard history and in every clipboard manager on the machine.
+
+    If the platform cannot deliver characters directly, this fails. It does
+    not find another way to get the text in.
+    """
+    ok, why = available()
+    if not ok:
+        return _fail("type", why)
+
+    text = str(text if text is not None else "")
+    label, origin = "", ""
+
+    if target is not None:
+        point, refusal = _resolve(target, "type")
+        if refusal is not None:
+            return refusal
+        assert point is not None
+        label, origin = point.label, point.origin
+        clicked = click(target)
+        if not clicked.ok:
+            return _fail("type", f"the field could not be focused: {clicked.error}",
+                         target=label, origin=origin)
+        time.sleep(HOVER_S)
+
+    native = {"windows": _type_windows, "mac": _type_mac,
+              "linux": _type_linux}.get(_OS)
+    if native is None:
+        return _fail("type", "this platform cannot deliver characters directly",
+                     target=label, origin=origin)
+    try:
+        problem = native(text)
+    except Exception as e:
+        problem = str(e)
+    if problem is not None:
+        return _fail("type", f"the text could not be typed: {problem}",
+                     target=label, origin=origin)
+
+    shown = text if len(text) <= 40 else text[:40] + "..."
+    return Act(ok=True, action="type", target=label, origin=origin,
+               detail=f"typed {len(text)} characters (unicode input, no clipboard)")
+
+
 def _deliver_text(text: str) -> tuple[str, str]:
     """(how it was delivered, "") or ("", why it could not be)."""
     if not text:

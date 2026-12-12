@@ -30,6 +30,24 @@ from core import outcome
 _WEB = {"web_search", "search_web", "fetch_page"}
 KNOWN = ("search_web", "web_search", "fetch_page", "notes", "write_file", "file_processor",
          "recall_memory")
+
+# The tools an OPERATOR profile may use — a background agent that drives the
+# machine rather than reading about it.
+#
+# WHY THIS IS A SEPARATE LIST AND NOT A FLAG ON THE ORDINARY ONE
+#     Because "nothing that acts" was a deliberate rule, not an oversight:
+#     core/tasks/tools.py exists so a background agent cannot be talked into
+#     acting on the user's computer by whatever it reads on a web page. Adding
+#     acting tools to the ordinary list would take that rule away from every
+#     agent in the project.
+#
+#     An operator profile asks for them BY NAME, in its own header. The
+#     request is visible in a file the user can read, and the safety floor
+#     (core/safety.py) still applies to every step it takes: no secret
+#     fields, no acting on the assistant's own window, and nothing
+#     irreversible without the user confirming it on the HUD.
+OPERATOR_TOOLS = ("screen_agent",)
+OPERATOR_MODES = ("operator",)
 _MAX_WRITE = 2_000_000
 
 _DECLS = {
@@ -94,12 +112,18 @@ def _inside(root: Path, rel: str) -> Path:
 
 
 class TaskTools:
-    def __init__(self, workdir: Path, wanted, log=print):
+    def __init__(self, workdir: Path, wanted, log=print, mode: str = ""):
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
         self._log = log
-        names = [n for n in dict.fromkeys(wanted) if n in KNOWN]
-        dropped = [n for n in wanted if n not in KNOWN]
+        wanted = list(wanted or [])
+        # An OPERATOR profile may ask for the screen tool. The ordinary
+        # profiles still cannot have it — the request has to be in the
+        # profile's own header for it to be granted at all.
+        self.is_operator = str(mode or "").lower() in OPERATOR_MODES
+        allowed = set(KNOWN) | (set(OPERATOR_TOOLS) if self.is_operator else set())
+        names = [n for n in dict.fromkeys(wanted) if n in allowed]
+        dropped = [n for n in wanted if n not in allowed]
         if dropped:
             log(f"[Tasks] not available to background agents: {', '.join(dropped)}")
         if _WEB & set(names) and "recall_memory" in names:
@@ -161,6 +185,14 @@ class TaskTools:
             if name == "recall_memory":
                 from memory.memory_manager import search_memory
                 return search_memory(str(args.get("query") or ""), limit=8)
+            if name == "screen_agent":
+                # The screen tool, for an operator profile. It goes through
+                # the same handler the conversation uses, so the safety floor
+                # in core/safety.py applies here exactly as it does there —
+                # and it is applied inside core/agency.py, not here, so there
+                # is one place where the rules live.
+                from core.action_loader import _call_handler
+                return str(_call_handler(self._action(name)["handler"], args, {}) or "Done.")
             from core.action_loader import _call_handler
             if name == "file_processor":
                 if str(args.get("action") or "").lower() in ("run", "test"):

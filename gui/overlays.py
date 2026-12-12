@@ -1199,6 +1199,7 @@ class MemoryOverlay(_HudOverlay):
         self._clear_layout()
 
         from memory.memory_manager import all_entries_for_ui
+        from memory.config_manager import get_obsidian_config
 
         hdr = QLabel("🧠  WHAT JARVIS REMEMBERS")
         hdr.setFont(hud_font(12, QFont.Weight.Bold))
@@ -1218,6 +1219,23 @@ class MemoryOverlay(_HudOverlay):
         cap.setFont(hud_font(7))
         cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         self._lay.addWidget(cap)
+
+        try:
+            obsidian = get_obsidian_config()
+            enabled = bool(obsidian.get("enabled"))
+            status_text = "OBSIDIAN  ON" if enabled else "OBSIDIAN  OFF"
+            vault = str(obsidian.get("vault_name") or obsidian.get("vault_path") or "").strip()
+            if vault:
+                status_text += "  •  " + vault
+            obs = QLabel(status_text)
+            obs.setFont(hud_font(7))
+            obs.setStyleSheet(
+                f"color: {C.GREEN if enabled else C.TEXT_DIM}; "
+                "background: transparent;"
+            )
+            self._lay.addWidget(obs)
+        except Exception:
+            pass
 
         if not rows:
             empty = QLabel("Nothing stored yet.")

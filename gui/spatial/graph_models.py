@@ -163,6 +163,52 @@ def _copy_json_object(
     return copied
 
 
+def copy_json_object(
+    value: object,
+    label: str = "payload",
+    error_type: type[DomainGraphError] = DomainGraphError,
+) -> JSONObject:
+    """Public strict JSON copy helper for renderer-independent spatial data."""
+    return _copy_json_object(value, label, error_type)
+
+
+def validate_json_payload(
+    value: object,
+    *,
+    label: str,
+    max_bytes: int,
+    max_depth: int,
+    error_type: type[DomainGraphError] = DomainGraphError,
+) -> JSONObject:
+    """Copy a strict JSON object and enforce size and nesting limits."""
+    copied = copy_json_object(value, label, error_type)
+    try:
+        encoded = json.dumps(
+            copied, allow_nan=False, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"),
+        )
+        size = len(encoded.encode("utf-8"))
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise error_type(f"{label} must contain valid JSON-compatible data") from exc
+    if size > max_bytes:
+        raise error_type(f"{label} exceeds the {max_bytes}-byte payload limit")
+
+    max_seen_depth = 0
+    stack: list[tuple[object, int]] = [(copied, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if type(item) not in (dict, list):
+            continue
+        max_seen_depth = max(max_seen_depth, depth)
+        if max_seen_depth > max_depth:
+            raise error_type(f"{label} exceeds the {max_depth}-level nesting limit")
+        if type(item) is dict:
+            stack.extend((child, depth + 1) for child in item.values())
+        else:
+            stack.extend((child, depth + 1) for child in item)
+    return copied
+
+
 def _require_record(
     value: object,
     *,
@@ -376,6 +422,7 @@ __all__ = [
     "CONTAINS",
     "CONNECTS_TO",
     "CONTROLS",
+    "copy_json_object",
     "DEPENDS_ON",
     "DomainGraphError",
     "DomainGraphSnapshot",
@@ -399,4 +446,5 @@ __all__ = [
     "DuplicateRelationshipError",
     "ContainmentCycleError",
     "ContainmentError",
+    "validate_json_payload",
 ]

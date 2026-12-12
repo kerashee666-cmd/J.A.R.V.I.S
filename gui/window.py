@@ -17,7 +17,8 @@ from pathlib import Path
 import psutil
 
 from PyQt6.QtCore import (
-    QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
+    QEasingCurve, QLineF, QMimeData, QObject,
+    QParallelAnimationGroup, QPointF,
     QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, QThread, Qt, QTimer,
     QUrl, pyqtSignal,
 )
@@ -85,6 +86,7 @@ from gui.overlays import (
 from gui.providers_panel import (
     ProvidersOverlay,
 )
+from gui.presence_panel import PresencePanel
 from gui.spatial import (
     ElementPosition,
     ElementSize,
@@ -130,10 +132,28 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
+    _presence_status_sig = pyqtSignal(object)
+    _presence_settings_sig = pyqtSignal(object)
+    _presence_action_sig = pyqtSignal(object)
+    _presence_system_event_sig = pyqtSignal(str)
+    _vis_open_sig   = pyqtSignal(str, str)   # (title, project_id) - a generated visualization
+    _plan_sig       = pyqtSignal(object)     # the agency plan in flight — live progress
+    _attention_sig  = pyqtSignal(str)       # what the being is noticing right now
 
     def __init__(self, face_path: str):
         super().__init__()
         self._face_path = face_path
+        self.on_presence_action = None
+        self.on_presence_system_event = None
+        self._presence_panel: PresencePanel | None = None
+        self._presence_windows_session = None
+        self._presence_notifications_available = False
+        self._presence_status = {
+            "camera_active": False,
+            "state": "off",
+            "message": "Presence monitoring is off",
+            "enrolled": False,
+        }
 
         # Load customization from config
         _cfg = _read_full_config()
@@ -145,7 +165,7 @@ class MainWindow(QMainWindow):
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
 
-        self.setWindowTitle(f"{_display} — {APP_VERSION}")
+        self.setWindowTitle("J.A.R.V.I.S")
         self.setMinimumSize(_MIN_W, _MIN_H)
         self.resize(_DEFAULT_W, _DEFAULT_H)
 
@@ -208,6 +228,7 @@ class MainWindow(QMainWindow):
         self.hud.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._content_panel = self._build_content_panel()
         self._quiz_panel = self._build_quiz_panel()
+        self._plan_panel = self._build_plan_panel()
 
         # Live camera container — replaces HUD when camera stream is active
         _cam_cont = QWidget()
@@ -381,6 +402,7 @@ class MainWindow(QMainWindow):
         self._hud_cam_stack.addWidget(self._video_cont)
         self._hud_cam_stack.addWidget(self._content_panel)
         self._hud_cam_stack.addWidget(self._quiz_panel)
+        self._hud_cam_stack.addWidget(self._plan_panel)
         self._stage_composite = QWidget()
         self._stage_composite_layout = QGridLayout(self._stage_composite)
         self._stage_composite_layout.setContentsMargins(8, 8, 8, 8)
@@ -411,6 +433,14 @@ class MainWindow(QMainWindow):
         )
         self._stage_current_id = self._stage_element_ids["reactor"]
         self._hud_cam_stack.setCurrentWidget(self.hud)
+
+        # The Visualization Workbench surface: the picture in the middle
+        # and the instruments down the side. It is built here but costs
+        # nothing until a visualization is asked for - no browser, no
+        # picture, no memory worth the name.
+        from gui.visualization_panel import VisualizationStage
+        self._vis_stage = VisualizationStage(parent=None)
+        self._vis_stage.hide()
 
         center_column = QWidget()
         center_layout = QVBoxLayout(center_column)
@@ -462,6 +492,8 @@ class MainWindow(QMainWindow):
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._codejob_sig.connect(self._show_code_job)
+        self._plan_sig.connect(self._show_plan)
+        self._attention_sig.connect(self._show_attention)
         self._reconfig_sig.connect(self._show_setup)
         self._camera_sig.connect(self._show_camera_frame)
         self._confirm_sig.connect(self._show_confirm_banner)
@@ -480,6 +512,11 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._presence_status_sig.connect(self._apply_presence_status)
+        self._vis_open_sig.connect(self._on_vis_open)
+        self._presence_settings_sig.connect(self._apply_presence_settings)
+        self._presence_action_sig.connect(self._dispatch_presence_action)
+        self._presence_system_event_sig.connect(self._dispatch_presence_system_event)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -512,6 +549,126 @@ class MainWindow(QMainWindow):
         LOOK.on_change(lambda _k: self._on_look_changed(_k))
         QTimer.singleShot(0, self._update_connectors)
         QTimer.singleShot(250, self._start_boot)
+        self._register_presence_session_notifications()
+
+    def set_presence_status(self, event: dict) -> None:
+        """Thread-safe presence status update; widget changes stay on Qt's thread."""
+        self._presence_status_sig.emit(dict(event or {}))
+
+    def set_presence_settings(self, settings: dict) -> None:
+        self._presence_settings_sig.emit(dict(settings or {}))
+
+    def _apply_presence_settings(self, settings: dict) -> None:
+        if self._presence_panel is not None:
+            self._presence_panel.set_settings(settings)
+
+    def _on_vis_open(self, title: str, project_id: str) -> None:
+        """Put a generated visualization on the central stage.
+
+        The signal carries the request across from whichever thread asked
+        for the visualization, so the widget work happens here, on the Qt
+        thread, where it belongs.
+        """
+        try:
+            from core.visualization import active_runtime
+            runtime = active_runtime()
+        except Exception as exc:
+            self._log.append_log(f"SYS: the workbench is unavailable: {exc}")
+            return
+        if runtime is None:
+            self._log.append_log("SYS: the visualization runtime is not up.")
+            return
+        self._vis_stage.set_runtime(runtime)
+        label = title or "Visualization"
+        if not self._activate_stage(
+            "visualization", ElementType.CUSTOM, label, self._vis_stage
+        ):
+            self._log.append_log(
+                f"SYS: {label} is running, but the stage is pinned elsewhere."
+            )
+            return
+        self._log.append_log(f"SYS: {label} is live.")
+
+    def _apply_presence_status(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        if "diagnostic" not in event:
+            self._presence_status.pop("diagnostic", None)
+        self._presence_status.update(event)
+        active = self._presence_status.get("camera_active") is True
+        state = str(self._presence_status.get("state") or "unknown").upper()
+        if hasattr(self, "_presence_status_label"):
+            self._presence_status_label.setText(
+                f"● CAMERA {state}" if active else f"○ PRESENCE {state}"
+            )
+            color = C.GREEN if active else C.TEXT_MED
+            self._presence_status_label.setStyleSheet(f"color: {color};")
+        if self._presence_panel is not None:
+            self._presence_panel.set_status(self._presence_status)
+        hud = getattr(self, "hud", None)
+        if hud is not None:
+            hud.set_presence(self._presence_status)
+
+    def _dispatch_presence_action(self, action: dict) -> None:
+        callback = self.on_presence_action
+        if callable(callback):
+            callback(dict(action or {}))
+        else:
+            self._log.append_log("SYS: Presence service is not connected.")
+
+    def _dispatch_presence_system_event(self, event: str) -> None:
+        callback = self.on_presence_system_event
+        if callable(callback):
+            callback(event)
+
+    def _open_presence_panel(self) -> None:
+        from memory.config_manager import get_presence_ir_mode, get_presence_settings
+        panel_settings = {**get_presence_settings(), "ir_mode": get_presence_ir_mode()}
+        if self._presence_panel is None:
+            self._presence_panel = PresencePanel(
+                self, settings=panel_settings
+            )
+            self._presence_panel.setAttribute(
+                Qt.WidgetAttribute.WA_DeleteOnClose, True
+            )
+            self._presence_panel.action_requested.connect(
+                self._presence_action_sig.emit
+            )
+            self._presence_panel.finished.connect(
+                lambda _result: setattr(self, "_presence_panel", None)
+            )
+        self._presence_panel.set_settings(panel_settings)
+        self._presence_panel.set_status(self._presence_status)
+        self._presence_panel.show()
+        self._presence_panel.raise_()
+        self._presence_panel.activateWindow()
+
+    def _register_presence_session_notifications(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            from core.windows_session import WindowsSessionNotifications
+            self._presence_windows_session = WindowsSessionNotifications(
+                int(self.winId()),
+                self._presence_system_event_sig.emit,
+            )
+            status = self._presence_windows_session.register(
+                QApplication.instance()
+            )
+            self._presence_notifications_available = status.available
+            if not status.available:
+                print(f"[Presence] {status.message}")
+        except Exception as exc:
+            self._presence_notifications_available = False
+            print(f"[Presence] Windows notifications unavailable: {exc}")
+
+    def closeEvent(self, event) -> None:
+        if self._presence_panel is not None:
+            self._presence_panel.close()
+        if self._presence_windows_session is not None:
+            self._presence_windows_session.close()
+            self._presence_windows_session = None
+        super().closeEvent(event)
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -1438,6 +1595,19 @@ class MainWindow(QMainWindow):
         self._stage_tile_btn.clicked.connect(self._toggle_stage_composition)
         layout.addWidget(self._stage_tile_btn)
 
+        self._presence_btn = QPushButton("SENSE")
+        self._presence_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._presence_btn.setToolTip("Local owner-presence and camera settings")
+        self._presence_btn.clicked.connect(self._open_presence_panel)
+        layout.addWidget(self._presence_btn)
+
+        self._presence_status_label = QLabel("○ PRESENCE OFF")
+        self._presence_status_label.setFont(hud_font(7, QFont.Weight.DemiBold))
+        self._presence_status_label.setToolTip(
+            "Camera activity is local-only; open SENSE for controls"
+        )
+        layout.addWidget(self._presence_status_label)
+
         self._left_rail_btn = QPushButton("L −")
         self._left_rail_btn.setFont(hud_font(8, QFont.Weight.Bold))
         self._left_rail_btn.setToolTip("Collapse or expand the system rail")
@@ -1452,6 +1622,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_stage_selector()
         self._update_stage_controls()
+        self._apply_presence_status(self._presence_status)
         return bar
 
     def _register_stage_element(
@@ -1979,11 +2150,27 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "_status_strip"):
             return
         mic = ("MIC · MUTED", "MUTED_C") if self._muted else ("MIC · LIVE", "GREEN")
-        self._status_strip.set_items([
+        attention = str(getattr(self, "_attention_text", "") or "")
+        items = [
             (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
             mic,
             (f"PROTOCOL · {APP_PROTOCOL}", "PRI"),
-        ])
+        ]
+        if attention:
+            # What the being is noticing, in one short item. It belongs in
+            # the strip rather than on the stage: a presence that takes over
+            # the screen every time it notices something is not a presence,
+            # it is an interruption.
+            items.append((f"ATTENTION · {attention}"[:46], "ACC2"))
+        self._status_strip.set_items(items)
+
+    def _show_attention(self, text: str):
+        """Slot — Qt main thread. What the being is noticing, right now."""
+        try:
+            self._attention_text = str(text or "")[:40]
+            self._refresh_status_strip()
+        except Exception:
+            pass
 
     def _build_left_panel(self) -> QWidget:
         w = QWidget()
@@ -2581,6 +2768,98 @@ class MainWindow(QMainWindow):
         w.body.addWidget(self._content_display)
         return w
 
+    # ── the agency plan, live ──────────────────────────────────────────────
+    # A multi-step screen job can take a while, and a job the user cannot see
+    # is a job they interrupt. So the plan is drawn as it runs, each step
+    # marked as it is attempted, and there is a STOP button on it: the whole
+    # point of handing the mouse to an assistant is that the user can take it
+    # back.
+    #
+    # The snapshot comes from core/agency.py and is a copy, so this slot never
+    # reads anything a worker thread is still changing.
+    def _build_plan_panel(self) -> QWidget:
+        """
+        The surface a screen plan runs on.
+        """
+        w = HoloPanel("PLAN", "")
+        w.setObjectName("PlanPanel")
+        w.hide()
+        self._plan_title_lbl = PanelText(w, "title")
+        self._plan_ts_lbl = PanelText(w, "code")
+
+        self._plan_stop_btn = IconButton("stop", 22)
+        self._plan_stop_btn.setToolTip("Stop this plan")
+        self._plan_stop_btn.clicked.connect(self._stop_plan)
+        w.add_header_widget(self._plan_stop_btn)
+
+        self._plan_display = QTextEdit()
+        self._plan_display.setReadOnly(True)
+        self._plan_display.setFont(px_font(13))
+        self._plan_display.setMinimumHeight(60)
+        self._plan_display.setFrameShape(QFrame.Shape.NoFrame)
+        self._plan_display.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self._plan_display.setStyleSheet(f"""
+            QTextEdit {{
+                background: transparent;
+                color: {C.TEXT};
+                border: none;
+                selection-background-color: {C.PRI_GHO};
+            }}
+        """ + scroll_css())
+        w.body.addWidget(self._plan_display)
+        return w
+
+    def _stop_plan(self) -> None:
+        """The user takes the machine back. Safe to press at any time."""
+        try:
+            from core import agency
+            stopped = agency.stop()
+        except Exception as e:
+            print(f"[Plan] could not stop the plan: {e}")
+            stopped = False
+        self._log.append_log("SYS: Plan stopped." if stopped
+                             else "SYS: There was no plan running.")
+
+    def _show_plan(self, plan: dict):
+        """Slot — Qt main thread. Draws the plan in flight."""
+        if not plan:
+            return
+        e = self._esc
+        col = lambda name: getattr(C, name, C.TEXT)
+        import time as _time
+
+        goal = str(plan.get("goal") or "")
+        self._plan_title_lbl.setText("PLAN")
+        self._plan_ts_lbl.setText(_time.strftime("%H:%M:%S"))
+
+        lines = []
+        for step in plan.get("steps") or []:
+            state = step.get("ok")
+            if state is None:
+                mark, colour = "○", col("TEXT_DIM")
+            elif step.get("confirmed"):
+                mark, colour = "✓", col("GREEN")
+            elif state:
+                mark, colour = "?", col("ACC2")
+            else:
+                mark, colour = "✕", col("RED")
+            text = str(step.get("describe") or step.get("action") or "")
+            extra = str(step.get("error") or step.get("detail") or "")
+            line = f"{mark} {text}"
+            if extra:
+                line += f"\n    {extra}"
+            lines.append(f'<span style="color:{colour}">{e(line)}</span>')
+
+        body = "\n".join(lines) if lines else "Nothing to do."
+        if goal:
+            body = f"<b>{e(goal)}</b>\n\n" + body
+        if plan.get("stopped"):
+            body += "\n\nStopped."
+        self._plan_display.setHtml(body)
+        self._show_stage_panel(self._plan_panel)
+
     def _show_stage_panel(self, panel: QWidget) -> None:
         """Promote existing content and quiz surfaces into the central stage."""
         if panel is self._content_panel:
@@ -2589,6 +2868,8 @@ class MainWindow(QMainWindow):
         elif panel is self._quiz_panel:
             title = self._quiz_title_lbl.text() or "QUIZ"
             self._activate_stage("quiz", ElementType.PANEL, title, panel)
+        elif panel is self._plan_panel:
+            self._activate_stage("plan", ElementType.PANEL, "PLAN", panel)
 
     def _dismiss_content_stage(self) -> None:
         self._content_panel.hide()
@@ -3574,7 +3855,7 @@ class MainWindow(QMainWindow):
         """Update all name/theme-dependent UI elements and persist to config."""
         self._assistant_name = name.strip() or "JARVIS"
         display = self._assistant_name.upper()
-        self.setWindowTitle(f"{display} — {APP_VERSION}")
+        self.setWindowTitle("J.A.R.V.I.S")
         self._title_lbl.setText(display)
         self._title_lbl.setToolTip(self._subtitle(display))
         self._log._ai_name_lc = self._assistant_name.lower()

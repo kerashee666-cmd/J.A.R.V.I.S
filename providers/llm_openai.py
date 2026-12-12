@@ -60,6 +60,10 @@ PRESETS: dict[str, str] = {
     "Together":             "https://api.together.xyz/v1",
     "Cerebras":             "https://api.cerebras.ai/v1",
     "MiniMax":              "https://api.minimax.io/v1",
+    # NVIDIA's hosted models. One key reaches the whole catalogue, and
+    # the catalogue is read live from /v1/models - so the model dropdown
+    # in the panel shows what that key can actually call.
+    "NVIDIA NIM":           "https://integrate.api.nvidia.com/v1",
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -127,6 +131,10 @@ CATALOG = (
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["MiniMax"], **_CLOUD,
                 "model": "MiniMax-M3.1-Flash"}},
+    {"id": "nvidia",     "label": "NVIDIA NIM",
+     "note": "cloud · needs a key · strong code models", "local": False,
+     "values": {"base_url": PRESETS["NVIDIA NIM"], **_CLOUD,
+                "model": "nvidia/nemotron-3-ultra-550b-a55b"}},
     {"id": "groq",       "label": "Groq",
      "note": "cloud · very fast · free tier", "local": False,
      "values": {"base_url": PRESETS["Groq"], **_CLOUD}},
@@ -662,7 +670,7 @@ PROVIDER = {
     "id": "openai_compat",
     "kind": "llm",
     "label": "OpenAI-compatible",
-    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · OpenAI · MiniMax",
+    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · OpenAI · MiniMax · NVIDIA NIM",
     # httpx ships with google-genai, so this is always true — checked anyway,
     # because a provider must never raise during discovery.
     "requires": ("httpx",),

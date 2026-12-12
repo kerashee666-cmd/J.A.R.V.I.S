@@ -1,0 +1,20 @@
+import os, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.chdir(ROOT)
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QFontDatabase, QFont, QFontMetrics
+app = QApplication.instance() or QApplication([])
+fams = QFontDatabase.families()
+print("families:", len(fams))
+print(fams[:40])
+f = QFont("Bahnschrift")
+f.setPixelSize(12)
+fm = QFontMetrics(f)
+print("Bahnschrift exactMatch:", QFontDatabase.hasFamily("Bahnschrift"))
+print("advance of 'PRESENCE':", fm.horizontalAdvance("PRESENCE"))
+f2 = QFont()
+f2.setPixelSize(12)
+fm2 = QFontMetrics(f2)
+print("default family:", f2.family(), "advance:", fm2.horizontalAdvance("PRESENCE"))

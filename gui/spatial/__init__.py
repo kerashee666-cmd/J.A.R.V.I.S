@@ -29,6 +29,27 @@ from gui.spatial.graph_models import (
     ContainmentCycleError,
     ContainmentError,
 )
+from gui.spatial.presentation_models import (
+    PresentationGeometry,
+    PresentationGraphSnapshot,
+    PresentationInstance,
+    PresentationReferenceError,
+    PresentationTarget,
+    PresentationTransform,
+    PresentationValidationError,
+    Viewport,
+)
+from gui.spatial.presentation_manager import (
+    PresentationManager,
+)
+from gui.spatial.runtime_state import (
+    RuntimeObjectState,
+    RuntimeReferenceError,
+    RuntimeStateManager,
+    RuntimeStateSnapshot,
+    RuntimeStateError,
+    RuntimeStatus,
+)
 from gui.spatial.scene_models import (
     AnimationSpec,
     ElementPosition,
@@ -66,14 +87,29 @@ __all__ = [
     "NodeHasChildrenError",
     "NodeNotFoundError",
     "PART_OF",
+    "PresentationGeometry",
+    "PresentationGraphSnapshot",
+    "PresentationInstance",
+    "PresentationManager",
+    "PresentationReferenceError",
+    "PresentationTarget",
+    "PresentationTransform",
+    "PresentationValidationError",
     "POWERED_BY",
     "REFERENCES",
     "RelationshipNotFoundError",
+    "RuntimeObjectState",
+    "RuntimeReferenceError",
+    "RuntimeStateError",
+    "RuntimeStateManager",
+    "RuntimeStateSnapshot",
+    "RuntimeStatus",
     "SIGNALS_TO",
     "Scene",
     "SceneManager",
     "UnsupportedSchemaVersionError",
     "VisualElement",
+    "Viewport",
     "rail_widths",
     "stage_change_allowed",
 ]

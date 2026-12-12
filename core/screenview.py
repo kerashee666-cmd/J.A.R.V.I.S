@@ -2927,6 +2927,249 @@ def pid_at(x: int, y: int) -> int:
         return 0
 
 
+def foreground_window() -> tuple[str, str, int, int]:
+    """The window in front: (process, title, pid, hwnd).
+
+    Cheap on purpose - no tree walk, no OCR. This is what the perception
+    sampler reads on every tick, so it has to cost nothing.
+    """
+    try:
+        return _foreground_windows()
+    except Exception:
+        return "", "", 0, 0
+
+
+# The Windows control classes, and what they ARE to us.
+_CLASS_ROLES = {
+    "edit": "edit", "richedit": "edit", "richtext": "edit", "tmemo": "edit",
+    "button": "button", "tbutton": "button", "tbitbtn": "button",
+    "combobox": "combobox", "tcombobox": "combobox",
+    "static": "text", "label": "text",
+    "listbox": "list", "tlistbox": "list", "syslistview32": "list",
+    "systreeview32": "tree", "systabcontrol32": "tab",
+}
+
+
+def _role_from_class(cls: str) -> str:
+    """What a window class IS, in our own small vocabulary."""
+    low = str(cls or "").casefold()
+    if not low:
+        return ""
+    if low in _CLASS_ROLES:
+        return _CLASS_ROLES[low]
+    # The .NET and Delphi class names carry the kind inside them.
+    for needle, role in (("edit", "edit"), ("button", "button"),
+                         ("combobox", "combobox"), ("static", "text"),
+                         ("listbox", "list"), ("listview", "list"),
+                         ("treeview", "tree"), ("tabcontrol", "tab")):
+        if needle in low:
+            return role
+    return ""
+
+
+# ES_PASSWORD - the style bit Windows sets on a password box.
+ES_PASSWORD = 0x0020
+
+
+def _is_password_style(style: int) -> bool:
+    """Is this style the one a password box carries?
+
+    The platform's own answer, read from the style bits rather than guessed
+    from the control's name or the text near it.
+    """
+    try:
+        return bool(int(style or 0) & ES_PASSWORD)
+    except Exception:
+        return False
+
+
+def _window_pid(hwnd: int) -> int:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _window_class(hwnd: int) -> str:
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(int(hwnd), buf, 256)
+        return buf.value or ""
+    except Exception:
+        return ""
+
+
+def _window_style(hwnd: int) -> int:
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # GWL_STYLE. Unlike the text of a control, a control's STYLE may be
+        # read from another process - which is what makes the password
+        # question answerable without asking the window anything.
+        user32.GetWindowLongW.restype = ctypes.c_long
+        return int(user32.GetWindowLongW(int(hwnd), -16))
+    except Exception:
+        return 0
+
+
+def _window_caption(hwnd: int, limit: int = 160) -> str:
+    """A control's caption - for a BUTTON's label, never for a field's text."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        buf = ctypes.create_unicode_buffer(limit)
+        length = wintypes.DWORD()
+        # WM_GETTEXT, with a timeout: a hung window must not hang the sampler.
+        ok = user32.SendMessageTimeoutW(int(hwnd), 0x000D, limit,
+                                         ctypes.byref(buf), 0x0002, 250,
+                                         ctypes.byref(length))
+        if ok:
+            return buf.value or ""
+        return ""
+    except Exception:
+        return ""
+
+
+def focused_control_info() -> tuple[str, str, bool, int]:
+    """The focused control: (name, role, is_secret, pid).
+
+    ONE element, not a tree - and NOT through COM.
+
+    This is the sampler's question, and the sampler runs on a background
+    thread every second or so. A UI Automation read there creates comtypes
+    objects whose Release() can end up running on a different thread, in an
+    apartment that was never initialised, and that has been measured on this
+    machine to take the whole process down with an access violation. The
+    sampler is the one thing that must never be the reason the app died.
+
+    So the question is asked the plain Win32 way: GetGUIThreadInfo says which
+    control has the focus, the class name says what it IS, and the
+    ES_PASSWORD style bit says whether it is a password box - the
+    platform's own answer, not a guess. When the platform will not say, the
+    answer is False rather than a guess: a check that cannot read the field
+    must not claim it is a password box.
+
+    The NAME is a caption, and only for controls that HAVE one (a button's
+    label). The text of a text field is never read here: that is the user's
+    typing, and a sampler has no business collecting it.
+    """
+    name, role, secret, pid = "", "", False, 0
+    if _OS != "windows":
+        return name, role, secret, pid
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUIThreadInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("flags", wintypes.DWORD),
+                        ("hwndActive", wintypes.HWND),
+                        ("hwndFocus", wintypes.HWND),
+                        ("hwndCapture", wintypes.HWND),
+                        ("hwndMenuOwner", wintypes.HWND),
+                        ("hwndMoveSize", wintypes.HWND),
+                        ("hwndCaret", wintypes.HWND),
+                        ("rcCaret", wintypes.RECT)]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd_fg = int(user32.GetForegroundWindow() or 0)
+        if not hwnd_fg:
+            return name, role, secret, pid
+        thread_id = int(user32.GetWindowThreadProcessId(hwnd_fg, None) or 0)
+        if not thread_id:
+            return name, role, secret, pid
+        info = _GUIThreadInfo()
+        info.cbSize = ctypes.sizeof(_GUIThreadInfo)
+        if not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            return name, role, secret, pid
+
+        hwnd = int(info.hwndFocus or 0) or int(info.hwndCaret or 0)
+        if not hwnd:
+            # The window in front has the focus itself.
+            return "", "window", False, _window_pid(hwnd_fg)
+
+        pid = _window_pid(hwnd)
+        role = _role_from_class(_window_class(hwnd))
+        # ES_PASSWORD - the platform's own answer to "is this a password box",
+        # readable from another process without asking the window anything.
+        secret = _is_password_style(_window_style(hwnd))
+        if role == "button":
+            name = _window_caption(hwnd)
+    except Exception:
+        pass
+    return name, role, secret, pid
+
+
+def foreground_class() -> str:
+    """The class name of the window in front — "Chrome_WidgetWin_1" and
+    friends. It is part of a secret's binding, so a look-alike window with
+    the same title but a different class is not the same window."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value or ""
+    except Exception:
+        return ""
+
+
+def focused_element() -> Optional[Element]:
+    """The focused control as an Element, or None.
+
+    One element, not a tree. This is how a password box is found without
+    reading the whole screen.
+    """
+    ensure_per_monitor_dpi()
+    try:
+        if _OS == "windows" and _HAS_PYWINAUTO:
+            from pywinauto.uia_defines import IUIA
+            from pywinauto.uia_element_info import UIAElementInfo
+            iuia = IUIA().iuia
+            handle = iuia.GetFocusedElement()
+            if not handle:
+                return None
+            info = UIAElementInfo(handle)
+            name = str(getattr(info, "name", "") or "")
+            value = str(getattr(info, "legacy_value", "") or "")
+            ctrl = str(getattr(info, "control_type", "") or "").replace(" ", "").lower()
+            role = {
+                "edit": ROLE_EDIT, "button": ROLE_BUTTON, "combobox": ROLE_COMBOBOX,
+                "checkbox": ROLE_CHECKBOX, "radiobutton": ROLE_RADIO,
+                "hyperlink": ROLE_LINK, "text": ROLE_TEXT, "list": ROLE_LIST,
+                "listitem": ROLE_LISTITEM, "menuitem": ROLE_MENUITEM,
+                "tab": ROLE_TAB, "document": ROLE_OTHER, "group": ROLE_GROUP,
+                "window": ROLE_WINDOW, "pane": ROLE_OTHER, "custom": ROLE_OTHER,
+            }.get(ctrl, ROLE_OTHER)
+            try:
+                rect = info.rectangle()
+                left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            except Exception:
+                left = top = 0
+                right = bottom = 0
+            try:
+                secret = bool(iuia.GetCurrentPropertyValue(30025))
+            except Exception:
+                secret = False
+            return Element(0, role, name, value, left, top,
+                          max(0, right - left), max(0, bottom - top),
+                          enabled=True, focused=True, protected=secret)
+    except Exception:
+        pass
+    return None
+
+
 def foreground_pid() -> int:
     if _OS != "windows":
         return 0

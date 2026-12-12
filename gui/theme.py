@@ -83,8 +83,8 @@ def _read_full_config() -> dict:
         return {}
 
 
-# Single source of truth for the release name — the window title, the header
-# badge and the readme must never disagree again.
+# Single source of truth for the release name shown in the header badge and
+# readme. The Windows window caption uses the product name instead.
 APP_VERSION  = "MARK LVIII"
 APP_PROTOCOL = APP_VERSION.split()[-1]
 

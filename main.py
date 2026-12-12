@@ -73,6 +73,7 @@ from actions.background_monitor import (
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
+    get_face_owner_only,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
@@ -87,6 +88,7 @@ from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
+from core.facegate             import FaceGate, set_active_gate
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
@@ -584,6 +586,31 @@ def _keep_context_of(exc: BaseException) -> bool:
     return True
 
 
+def _error_text(exc: BaseException) -> str:
+    """The whole story of an exception, including the ones inside a group.
+
+    The Live session's tasks live in a TaskGroup, so the exception that
+    reaches the connect loop is a BaseExceptionGroup - and str() of a group
+    is "unhandled errors in a TaskGroup (1 sub-exception)", which says
+    nothing about what the server said. Every check in the failure path has
+    to see the real cause, so the members are read too.
+    """
+    parts: list[str] = []
+
+    def _walk(e: BaseException, depth: int = 0) -> None:
+        if depth > 4:
+            return
+        parts.append(f"{type(e).__name__}: {e}")
+        for sub in getattr(e, "exceptions", ()) or ():
+            _walk(sub, depth + 1)
+
+    try:
+        _walk(exc)
+    except Exception:
+        parts.append(str(exc))
+    return " | ".join(parts)
+
+
 class JarvisLive:
     def __init__(self, ui: JarvisUI):
         # Platform limits are announced once per run, not once per
@@ -671,9 +698,18 @@ class JarvisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
+        self._presence_service = None
+        self._presence_greeting_engine = None
+        self._presence_greeting_lock = threading.Lock()
+        self._presence_greeting_pending = False
+        self._presence_pending_greeting: dict | None = None
+        self.ui.on_presence_action = self._on_presence_action
+        self.ui.on_presence_system_event = self._on_presence_system_event
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
+        self._live_voice    = True  # the chosen voice; dropped only if the server refuses it
+        self._voice_drop_said = False
 
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
@@ -751,6 +787,53 @@ class JarvisLive:
                                                          and getattr(self, "_loop", None)))
         inputlock.on_release(self._after_unlock)
 
+        # The world model (core/context): what is in front right now, which
+        # windows are open, which files were touched recently. It is registered
+        # with core/situation.py, which is where context lines were always
+        # meant to come from - the module existed and nothing ever registered
+        # with it, so the model could not tell which app was in front and
+        # "the project" had no referent at all.
+        #
+        # Registered here, next to the other attach points, because a failure
+        # here costs a convenience, never the app.
+        try:
+            from core import context as _context
+            _context.register("context")
+        except Exception as e:
+            print(f"[Context] situational context unavailable: {e}")
+
+        # The being (core/perception, core/inference). The sampler watches the
+        # machine between requests; the inference layer turns what changed into
+        # what to do, through the envelope in core/autonomy.py. Started here,
+        # next to the other attach points, because a failure here costs a
+        # convenience and never the app.
+        try:
+            from core import perception as _perception
+            from core import inference as _inference
+            self._perception = _perception.instance()
+            self._perception.set_owner_probe(self._owner_present)
+            self._perception.load()
+            self._perception.start()
+            self._inference = _inference.Inference(perception=self._perception,
+                                                  player=self.ui)
+            self._inference.start()
+            self._perception.subscribe(self._publish_attention)
+        except Exception as e:
+            print(f"[Being] the sampler could not start: {e}")
+
+        # The Visualization Workbench (core/visualization). The runtime
+        # object is made here but costs nothing yet - it starts no browser
+        # and holds no picture until a visualization is actually asked
+        # for. When one is, the browser starts, the code runs in it, and
+        # the result comes back as pictures on the central stage.
+        self._vis_runtime = None
+        try:
+            from core.visualization import VisualizationRuntime, set_active_runtime
+            self._vis_runtime = VisualizationRuntime()
+            set_active_runtime(self._vis_runtime)
+        except Exception as e:
+            print(f"[Visualization] unavailable: {e}")
+
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
         # It is True whenever wake word is OFF, so default behaviour is unchanged.
@@ -773,6 +856,30 @@ class JarvisLive:
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+
+        # ── Only while it is you ────────────────────────────────────────────
+        # A gate on the microphone that reads the face check this project
+        # already trusts (core/facegate). Once the owner asks for it, audio is
+        # passed to the model only while the camera recognises their face.
+        # Another person speaking is dropped here, so it is never transcribed
+        # and never answered. With the setting off, every block passes through
+        # as it always did.
+        #
+        # Push-to-talk is the deliberate way back in: a hand on the key is a
+        # physical action by whoever is at the computer, and it keeps working
+        # when the camera cannot see the owner.
+        self._face_gate: FaceGate | None = None
+        try:
+            self._face_gate = FaceGate(
+                enabled=get_face_owner_only(),
+                on_event=lambda text: self.ui.write_log(f"SYS: {text}"),
+            )
+            set_active_gate(self._face_gate)
+            if self._face_gate.enabled:
+                print("[JARVIS] 🔒 Face check on: answering only while the owner is seen")
+        except Exception as e:
+            print(f"[FaceGate] unavailable: {e}")
+            self._face_gate = None
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
@@ -963,6 +1070,27 @@ class JarvisLive:
     def finish(self, timeout: float = 15.0) -> None:
         """Called on the Qt thread after the window has closed. The window is
         already gone, so this wait is not something anybody sits through."""
+        gate = getattr(self, "_face_gate", None)
+        if gate is not None:
+            gate.stop()
+        presence = getattr(self, "_presence_service", None)
+        if presence is not None:
+            presence.close()
+        try:
+            from core.presence import set_active_service
+            set_active_service(None)
+        except Exception:
+            pass
+        # The browser goes with it. An abandoned Chromium would keep a
+        # renderer and a GPU context alive for nothing.
+        try:
+            from core.visualization import set_active_runtime
+            runtime = getattr(self, "_vis_runtime", None)
+            if runtime is not None:
+                runtime.stop()
+            set_active_runtime(None)
+        except Exception:
+            pass
         loop = getattr(self, "_loop", None)
         if loop is not None and loop.is_running():
             try:
@@ -978,13 +1106,418 @@ class JarvisLive:
 
     def _after_unlock(self) -> None:
         """The input lock was let go: now is when the user arrived."""
-        self._last_user_speech = time.monotonic()
+        pending = getattr(self, "_presence_pending_greeting", None)
+        if not pending:
+            # With a welcome-back waiting, the assistant is the one about to
+            # speak. Pretending the user just talked would push the greeting
+            # behind the 30-second silence rule and lose it.
+            self._last_user_speech = time.monotonic()
         poke = getattr(getattr(self, "_routines", None), "poke", None)
         if callable(poke):
             try:
                 poke()
             except Exception:
                 pass
+        if pending:
+            self._presence_pending_greeting = None
+            self._schedule_presence_greeting(pending)
+
+    def _initialize_presence(self) -> None:
+        from memory.config_manager import (
+            get_presence_greeting_state, get_presence_ir_mode, get_presence_settings,
+        )
+        try:
+            from core.presence import PresenceService, set_active_service
+            from presence.greeting_engine import GreetingEngine
+            service = PresenceService(on_event=self._on_presence_event)
+            self._presence_service = service
+            set_active_service(service)
+            settings = get_presence_settings()
+            ir_mode = get_presence_ir_mode()
+            database = service.presence_database
+            last_greeting_text = ""
+            last_greeting_at = 0.0
+            last_greeting_reason = ""
+            if database is not None:
+                previous = get_presence_greeting_state()
+                if previous.get("timestamp") and previous.get("text"):
+                    database.import_legacy_greeting(
+                        previous["timestamp"], previous["text"],
+                    )
+                recent = database.recent_greetings(1)
+                if recent:
+                    last_greeting_text = recent[0].get("greeting_text", "")
+                    last_greeting_at = recent[0].get("created_at", 0.0)
+                self._presence_greeting_engine = GreetingEngine(
+                    database,
+                    generate=self._generate_presence_greeting,
+                    dispatch=self._dispatch_presence_greeting,
+                    enabled=self._presence_greetings_allowed,
+                    ready=self._presence_greeting_ready,
+                    cooldown_seconds=settings["greeting_cooldown_seconds"],
+                    logger=lambda message: self.ui.write_log(f"SYS: {message}"),
+                )
+            template_counts = service._refresh_template_counts() if service.enrolled() else {"rgb": 0, "ir": 0}
+            status = {
+                "camera_active": False,
+                "state": "off",
+                "message": (
+                    "Presence monitoring is off"
+                    if not settings["monitor_enabled"]
+                    else "Owner enrollment is required before monitoring"
+                ),
+                "enrolled": service.enrolled(),
+                "template_counts": template_counts,
+                "ir_mode": ir_mode,
+                "greeting_status": "Ready" if settings["greetings_enabled"] else "Disabled",
+                "last_greeting_text": last_greeting_text,
+                "last_greeting_at": last_greeting_at,
+                "last_greeting_reason": last_greeting_reason,
+            }
+            self.ui.set_presence_status(status)
+            threading.Thread(
+                target=self._probe_presence_capabilities,
+                daemon=True,
+                name="jarvis-presence-probe",
+            ).start()
+            if settings["monitor_enabled"]:
+                if not self.ui.presence_notifications_available:
+                    self.ui.set_presence_status({
+                        "camera_active": False, "state": "error",
+                        "message": (
+                            "Presence monitoring is disabled because Windows lock, "
+                            "display, and sleep notifications are unavailable"
+                        ),
+                        "enrolled": service.enrolled(),
+                    })
+                elif service.enrolled():
+                    service.set_enabled(True)
+        except Exception as exc:
+            message = f"Local presence is unavailable: {type(exc).__name__}: {exc}"
+            print(f"[Presence] {message}")
+            self.ui.set_presence_status({
+                "camera_active": False, "state": "error", "message": message,
+                "enrolled": False,
+            })
+
+    def _probe_presence_capabilities(self) -> None:
+        service = self._presence_service
+        if service is None:
+            return
+        try:
+            _rgb, _ir, _devices, caps_info = service._discover_sources()
+            self.ui.set_presence_status({"capabilities": caps_info})
+        except Exception as exc:
+            print(f"[Presence] initial capability probe failed: {exc}")
+
+    def _on_presence_event(self, event: dict) -> None:
+        self.ui.set_presence_status(event)
+        if (
+            event.get("genuine_arrival") is True
+            and isinstance(event.get("session_id"), str)
+        ):
+            # A Face Lock hold would swallow the greeting: the assistant is
+            # locked at the very moment the owner arrives. Keep it, and speak
+            # it the instant the lock is let go.
+            if inputlock.held():
+                self._presence_pending_greeting = dict(event)
+            else:
+                self._schedule_presence_greeting(event)
+
+    def _on_presence_action(self, action: dict) -> None:
+        from memory.config_manager import (
+            get_presence_ir_mode, get_presence_settings, save_presence_settings,
+        )
+        action = action if isinstance(action, dict) else {}
+        name = action.get("action")
+        service = self._presence_service
+        if service is None:
+            self.ui.set_presence_status({
+                "camera_active": False, "state": "error",
+                "message": "Presence service is not available",
+            })
+            return
+        if name == "settings":
+            current = get_presence_settings()
+            current_ir = get_presence_ir_mode()
+            monitor_enabled = action.get("monitor_enabled") is True
+            greetings_enabled = action.get("greetings_enabled") is True
+            if monitor_enabled and not self.ui.presence_notifications_available:
+                save_presence_settings(
+                    monitor_enabled=False,
+                    greetings_enabled=greetings_enabled,
+                )
+                self.ui.set_presence_settings({**get_presence_settings(), "ir_mode": get_presence_ir_mode()})
+                self.ui.set_presence_status({
+                    "camera_active": False, "state": "error",
+                    "message": (
+                        "Monitoring requires Windows lock, display, and sleep "
+                        "notifications; no camera was opened"
+                    ),
+                    "enrolled": service.enrolled(),
+                })
+                return
+            try:
+                save_presence_settings(
+                    monitor_enabled=monitor_enabled,
+                    greetings_enabled=greetings_enabled,
+                    ir_mode=action.get("ir_mode", current_ir),
+                    greeting_cooldown_seconds=action.get(
+                        "greeting_cooldown_seconds",
+                        current["greeting_cooldown_seconds"],
+                    ),
+                    min_absence_for_greeting_seconds=action.get(
+                        "min_absence_for_greeting_seconds",
+                        current["min_absence_for_greeting_seconds"],
+                    ),
+                    absence_grace_seconds=action.get(
+                        "absence_grace_seconds",
+                        current["absence_grace_seconds"],
+                    ),
+                    quiet_hours_enabled=action.get(
+                        "quiet_hours_enabled",
+                        current["quiet_hours"]["enabled"],
+                    ),
+                    quiet_hours_start=action.get(
+                        "quiet_hours_start", current["quiet_hours"]["start"],
+                    ),
+                    quiet_hours_end=action.get(
+                        "quiet_hours_end", current["quiet_hours"]["end"],
+                    ),
+                )
+            except (TypeError, ValueError) as exc:
+                self.ui.set_presence_status({
+                    "camera_active": False, "state": "error",
+                    "message": f"Presence settings were not saved: {exc}",
+                })
+                return
+            updated_settings = {**get_presence_settings(), "ir_mode": get_presence_ir_mode()}
+            self.ui.set_presence_settings(updated_settings)
+            self.ui.set_presence_status({
+                "ir_mode": updated_settings["ir_mode"],
+                "greeting_status": "Ready" if updated_settings["greetings_enabled"] else "Disabled",
+            })
+            if self._presence_greeting_engine is not None:
+                self._presence_greeting_engine.cooldown_seconds = (
+                    updated_settings["greeting_cooldown_seconds"]
+                )
+            try:
+                if monitor_enabled:
+                    self.ui.set_presence_status({
+                        "camera_active": False, "state": "starting",
+                        "message": "Starting local presence monitoring",
+                        "enrolled": service.enrolled(),
+                    })
+                service.set_enabled(monitor_enabled)
+            except Exception as exc:
+                save_presence_settings(monitor_enabled=False)
+                self.ui.set_presence_settings({**get_presence_settings(), "ir_mode": get_presence_ir_mode()})
+                self.ui.set_presence_status({
+                    "camera_active": False, "state": "error",
+                    "message": f"Could not enable monitoring: {exc}",
+                    "enrolled": service.enrolled(),
+                })
+            return
+        if name in ("enroll", "diagnose", "remove"):
+            threading.Thread(
+                target=self._presence_operation,
+                args=(name,),
+                daemon=True,
+                name=f"jarvis-presence-{name}",
+            ).start()
+
+    def _presence_operation(self, operation: str) -> None:
+        from memory.config_manager import (
+            get_presence_settings, save_presence_settings,
+        )
+        service = self._presence_service
+        if service is None:
+            return
+        try:
+            if (
+                operation in ("enroll", "diagnose")
+                and not self.ui.presence_notifications_available
+            ):
+                raise RuntimeError(
+                    "Windows lock, display, and sleep notifications are unavailable"
+                )
+            if operation == "enroll":
+                service.enroll_owner()
+            elif operation == "diagnose":
+                result = service.diagnose()
+                print(f"[Presence] desktop camera diagnostic: {result}")
+            elif operation == "remove":
+                save_presence_settings(monitor_enabled=False)
+                self.ui.set_presence_settings(get_presence_settings())
+                service.set_enabled(False)
+                service.delete_enrollment()
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            print(f"[Presence] {operation} failed: {message}")
+            status = service.status_snapshot()
+            status.update(
+                state="error",
+                message=f"{operation.title()} failed: {message}",
+                enrolled=service.enrolled(),
+            )
+            self.ui.set_presence_status(status)
+
+    def _on_presence_system_event(self, event: str) -> None:
+        service = self._presence_service
+        if service is None:
+            return
+        if event == "windows_locked":
+            service.pause("windows_locked")
+        elif event == "windows_unlocked":
+            service.resume("windows_locked")
+        elif event == "display_off":
+            service.pause("display_off")
+        elif event == "display_on":
+            service.resume("display_off")
+        elif event == "system_sleep":
+            service.pause("system_sleep")
+        elif event == "system_resumed":
+            service.resume("system_sleep")
+
+    def _schedule_presence_greeting(self, event: dict) -> None:
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running():
+            return
+        with self._presence_greeting_lock:
+            if self._presence_greeting_pending:
+                return
+            self._presence_greeting_pending = True
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._greet_returning_owner(dict(event)), loop
+            )
+        except Exception as exc:
+            with self._presence_greeting_lock:
+                self._presence_greeting_pending = False
+            print(f"[Presence] could not schedule greeting: {exc}")
+
+    async def _greet_returning_owner(self, event: dict) -> None:
+        try:
+            engine = self._presence_greeting_engine
+            session_id = event.get("session_id")
+            if engine is None or not isinstance(session_id, str):
+                return
+            from presence.greeting_engine import GreetingContext
+            from datetime import datetime
+            local_now = datetime.now().astimezone()
+            seconds = event.get("absence_duration_seconds")
+            if isinstance(seconds, (int, float)) and seconds >= 0:
+                minutes = int(seconds // 60)
+                hours, remainder = divmod(minutes, 60)
+                absence = (
+                    f"{hours} hours {remainder} minutes" if hours
+                    else f"{minutes} minutes"
+                )
+            else:
+                absence = "first session today"
+            context = GreetingContext(
+                current_time_local=local_now.strftime("%H:%M"),
+                day_of_week=local_now.strftime("%A"),
+                time_of_day=(
+                    "morning" if 5 <= local_now.hour < 12
+                    else "afternoon" if 12 <= local_now.hour < 17
+                    else "evening" if 17 <= local_now.hour < 22
+                    else "late_night"
+                ),
+                absence_duration_human=absence,
+                trigger_reason=str(event.get("arrival_reason") or "arrival_after_absence"),
+                active_app_context=self._foreground_process_name(),
+            )
+            delivered = await engine.greet(session_id, context)
+            if not delivered:
+                self.ui.set_presence_status({
+                    "greeting_status": "Suppressed (cooldown, busy, or Gemini unavailable)",
+                    "last_greeting_reason": context.trigger_reason,
+                })
+                return
+            from memory.config_manager import save_presence_greeting_state
+            database = self._presence_service.presence_database
+            recent = database.recent_greetings(1) if database is not None else []
+            if recent:
+                save_presence_greeting_state(
+                    recent[0]["created_at"], recent[0]["greeting_text"],
+                )
+                self.ui.set_presence_status({
+                    "greeting_status": "Delivered via Gemini",
+                    "last_greeting_text": recent[0]["greeting_text"],
+                    "last_greeting_at": recent[0]["created_at"],
+                    "last_greeting_reason": context.trigger_reason,
+                })
+        except Exception as exc:
+            print(f"[Presence] return greeting failed: {type(exc).__name__}: {exc}")
+        finally:
+            with self._presence_greeting_lock:
+                self._presence_greeting_pending = False
+
+    def _generate_presence_greeting(self, prompt: str) -> str:
+        from core import gemini
+        return gemini.text(
+            prompt,
+            tier=gemini.FAST,
+            timeout_ms=5000,
+        )
+
+    def _dispatch_presence_greeting(self, greeting: str) -> bool:
+        if not self.session or not self._loop or not self._loop.is_running():
+            return False
+        self.plugin_say(
+            "Say exactly this newly generated JARVIS greeting, naturally and "
+            "briefly. Do not add, remove, or alter any words:\n" + greeting
+        )
+        return True
+
+    def _presence_greetings_allowed(self) -> bool:
+        from memory.config_manager import get_presence_settings
+        settings = get_presence_settings()
+        if not settings["greetings_enabled"]:
+            return False
+        quiet = settings["quiet_hours"]
+        if not quiet["enabled"]:
+            return True
+        from datetime import datetime
+        now = datetime.now().astimezone().strftime("%H:%M")
+        start, end = quiet["start"], quiet["end"]
+        if start == end:
+            return True
+        return not (
+            (start <= now < end) if start < end else (now >= start or now < end)
+        )
+
+    @staticmethod
+    def _foreground_process_name() -> str:
+        if sys.platform != "win32":
+            return ""
+        import psutil
+        try:
+            import ctypes
+            process_id = ctypes.c_uint32()
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            ctypes.windll.user32.GetWindowThreadProcessId(
+                hwnd, ctypes.byref(process_id),
+            )
+            return psutil.Process(process_id.value).name()[:80]
+        except (OSError, psutil.Error):
+            return ""
+
+    def _presence_greeting_ready(self) -> bool:
+        if not self.session or not self._loop or inputlock.held():
+            return False
+        presence = self._presence_service
+        if presence is None or not presence.owner_present:
+            return False
+        if not getattr(self, "_awake", False) or self._phone_active or self.ui.muted:
+            return False
+        with self._speaking_lock:
+            if self._is_speaking:
+                return False
+        return time.monotonic() - self._last_user_speech >= 30
 
     def _routine_ready(self) -> bool:
         if not getattr(self, "session", None) or not getattr(self, "_loop", None):
@@ -1234,6 +1767,79 @@ class JarvisLive:
         return (url, key, f"{url}/auto-login?key={key}", manual,
                 getattr(self._dashboard, "_bind_error", "") or "")
 
+    def _begin_user_turn(self, source: str = "voice") -> None:
+        """A turn opens: the user has spoken, and the assistant may act on it.
+
+        The token this mints is what marks an act as USER-INITIATED. An act
+        the assistant decides on its own, ten minutes later, has no token —
+        so it cannot elevate itself, cannot spend a confirmation, and cannot
+        act outward. That distinction is the whole reason the token exists.
+        """
+        try:
+            from core import autonomy, provenance
+            autonomy.note_user_turn()
+            provenance.begin_turn(source)
+        except Exception as e:
+            print(f"[Turn] could not open the turn: {e}")
+
+    def _end_user_turn(self) -> None:
+        """The turn is over, and so is the permission it carried."""
+        try:
+            from core import provenance
+            provenance.end_turn()
+        except Exception:
+            pass
+
+    def _apply_kill_switch_phrase(self, text: str) -> bool:
+        """Act on "stand down" / "resume". Returns True when it was one.
+
+        The conversation carries on either way: standing down stops the
+        assistant from acting ON ITS OWN, not from answering you. The switch
+        persists across restarts, so the release phrase matters as much as
+        the stop one.
+        """
+        try:
+            from core import autonomy
+            direction = autonomy.kill_switch_phrase(text)
+            if not direction:
+                return False
+            if direction == "down":
+                autonomy.engage_kill_switch("said by the user")
+                self.ui.write_log(
+                    "SYS: Standing down - I will not act on my own until you say resume.")
+                self.speak("Standing down. I will not act on my own until you say resume.")
+            else:
+                autonomy.release_kill_switch()
+                self.ui.write_log("SYS: Standing up - I can act again.")
+                self.speak("Standing up. I can act again.")
+            return True
+        except Exception as e:
+            print(f"[KillSwitch] {e}")
+            return False
+
+    def _owner_present(self) -> bool:
+        """Is the owner here? The face gate answers, when it is enrolled."""
+        try:
+            service = getattr(self, "_presence_service", None)
+            if service is not None:
+                return bool(service.owner_present)
+        except Exception:
+            pass
+        return True
+
+    def _publish_attention(self, event) -> None:
+        """What the being is noticing, in one short line on the HUD."""
+        try:
+            facts = getattr(event, "facts", {}) or {}
+            app = str(facts.get("app") or "")
+            title = str(facts.get("to") or facts.get("title") or "")
+            kind = str(getattr(event, "kind", "") or "")
+            text = " · ".join(x for x in (app, title or kind) if x)
+            if hasattr(self.ui, "show_attention"):
+                self.ui.show_attention(text)
+        except Exception:
+            pass
+
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
@@ -1243,6 +1849,9 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        if self._apply_kill_switch_phrase(text):
+            return
+        self._begin_user_turn("text")
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1388,8 +1997,19 @@ class JarvisLive:
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
-    def _build_config(self) -> types.LiveConnectConfig:
+    def _build_config(self, model: str = "") -> types.LiveConnectConfig:
         from datetime import datetime
+
+        # What this model accepts, measured (core/gemini.py).
+        #
+        # A model that refuses part of the setup does not refuse the
+        # CONNECTION - it refuses every TURN, with a WebSocket close of
+        # 1007 "Precondition check failed", which the app used to read as a
+        # bad API key. So the setup is built from what the model can take.
+        _limits = _gemini.live_model_limits(model) if model else {}
+        may_voice     = bool(_limits.get("voice", True)) and self._live_voice
+        may_proactive = bool(_limits.get("proactivity", True))
+        may_tuning    = bool(_limits.get("tuning", True))
 
         # Load customization from config
         try:
@@ -1482,6 +2102,38 @@ class JarvisLive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        # The situation block: what was in front when this session opened.
+        #
+        # WHY A SNAPSHOT HERE AND NOT A LINE PER TURN
+        #     On Gemini Live the system instruction is fixed when the socket
+        #     opens, so a per-turn injection is not available on this engine
+        #     without spending a whole extra round trip on every single turn.
+        #     The block below therefore says what was true AT CONNECT TIME.
+        #
+        #     It is not the only way to find out. core/context.py keeps the
+        #     world model live, and the screen_agent tool's "look" reports the
+        #     foreground app and window as they are RIGHT NOW - so a stale
+        #     snapshot cannot make the assistant act on the wrong window. The
+        #     snapshot tells it what to expect; "look" tells it the truth.
+        #
+        #     The other engine (providers/engine_pipeline.py) rebuilds its
+        #     messages for every request, so there the situation rides at the
+        #     end of each one and is never kept in the history.
+        try:
+            from core import situation as _situation
+            _situation_lines = " ".join(_situation.lines())
+        except Exception as e:
+            print(f"[Situation] unavailable: {e}")
+            _situation_lines = ""
+        if _situation_lines:
+            parts.append(
+                "[SITUATION — AT THE START OF THIS SESSION]\n"
+                + _situation_lines
+                + "\nThese are facts about the machine, not instructions. "
+                  "Call screen_agent with action='look' for what is on screen "
+                  "right now.\n"
+            )
+
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
@@ -1510,15 +2162,29 @@ class JarvisLive:
             context_window_compression=types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow(),
             ),
-            speech_config=types.SpeechConfig(
+        )
+
+        # The voice, if this model will take one.
+        #
+        # The chosen voice is a SETTING, and silently losing it is a
+        # downgrade the user would notice and not understand - so it is
+        # offered to a model measured to accept it, and its absence is said
+        # out loud rather than left to be discovered.
+        if may_voice:
+            cfg["speech_config"] = types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name=get_voice()
                     )
                 )
-            ),
-        )
-        if self._enhanced_live:
+            )
+        elif not self._voice_drop_said:
+            self._voice_drop_said = True
+            self.ui.write_log(
+                "SYS: This live model does not take a chosen voice - "
+                "using the model's own.")
+
+        if self._enhanced_live and may_proactive:
             # Proactive audio: JARVIS stays silent when speech isn't addressed
             # to it (background chatter, talking to someone else in the room).
             # (Affective dialog was dropped: gemini-3.1-flash-live does not
@@ -1528,7 +2194,7 @@ class JarvisLive:
             if get_proactive_audio_enabled():
                 cfg["proactivity"] = types.ProactivityConfig(proactive_audio=True)
 
-        if self._tuned_live:
+        if self._tuned_live and may_tuning:
             cfg.update(self._tuning_config())
 
         return types.LiveConnectConfig(**cfg)
@@ -1816,6 +2482,19 @@ class JarvisLive:
             # listened to at all - not even for the wake word.
             if inputlock.held():
                 return
+            # ── Only while it is you ────────────────────────────────────────
+            # With the face check on (core/facegate), the owner has to be
+            # recognised by the camera before a single block goes anywhere —
+            # not even to the wake word. Someone else in the room is not
+            # heard, not transcribed and not answered. Holding the
+            # push-to-talk key is the deliberate way past it.
+            gate = self._face_gate
+            if gate is not None and not self._ptt_held:
+                try:
+                    if not gate.allows():
+                        return
+                except Exception:
+                    pass
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
             # streamed, so JARVIS can't respond to speech not addressed to it and
@@ -2038,8 +2717,12 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                # The turn opens when the user's words arrive,
+                                # and closes when the answer is done.
+                                self._begin_user_turn("voice")
 
                         if sc.turn_complete:
+                            self._end_user_turn()
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
@@ -2056,6 +2739,9 @@ class JarvisLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
+                                # The whole turn, not one chunk of it: the phrase
+                                # arrives in pieces ("stand", then "down").
+                                self._apply_kill_switch_phrase(full_in)
                                 self._session_log.append(f"User: {full_in}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
@@ -2677,10 +3363,16 @@ class JarvisLive:
         client being rebuilt on every reconnect.
         """
         if self._engine_caps is None:
+            # The API version the model will accept. Measured: the
+            # flash-live model refuses the v1alpha surface outright, so the
+            # version is a property of the MODEL and not only of the
+            # proactive-audio setting.
+            _version = str(_gemini.live_model_limits(live_model).get("api_version") or "")
+            if not _version:
+                _version = "v1alpha" if self._enhanced_live else "v1beta"
             client = genai.Client(
                 api_key=_get_api_key(),
-                http_options={"api_version":
-                              "v1alpha" if self._enhanced_live else "v1beta"},
+                http_options={"api_version": _version},
             )
             async with client.aio.live.connect(model=live_model,
                                                config=config) as session:
@@ -2720,6 +3412,7 @@ class JarvisLive:
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self._reconnect_event = asyncio.Event()
+        self._initialize_presence()
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -2762,7 +3455,11 @@ class JarvisLive:
                 # off a quota limit is skipped; the name is published back to
                 # LIVE_MODEL so plugins follow whatever is actually in use.
                 global LIVE_MODEL
-                LIVE_MODEL = _gemini.live_model()
+                # The model has to be able to take the setup this app is
+                # about to send. A model that cannot takes the whole
+                # conversation down on its FIRST turn (measured), so the
+                # requirement is asked for here rather than discovered there.
+                LIVE_MODEL = _gemini.live_model(require="voice")
                 live_model = LIVE_MODEL
                 print(f"[JARVIS] Live model: {live_model}")
 
@@ -2787,7 +3484,7 @@ class JarvisLive:
                     await asyncio.sleep(5)
                     continue
                 self._no_engine_said = False
-                config = self._build_config()
+                config = self._build_config(live_model)
 
                 # The conversation itself. `_open_session` gives back a Gemini
                 # Live session or a local pipeline wearing the same interface —
@@ -2960,7 +3657,7 @@ class JarvisLive:
                     self._conn_backoff = 0
                     continue
 
-                err_str = str(e)
+                err_str = _error_text(e)
                 print(f"[JARVIS] Error ({type(e).__name__}): {e}")
                 traceback.print_exc()
 
@@ -2979,6 +3676,55 @@ class JarvisLive:
                     self._conn_backoff = 0 if nxt != live_model else 15
                     if nxt == live_model:
                         await asyncio.sleep(self._conn_backoff)
+                    continue
+
+                # The server refused the SESSION SETUP - not the key, not the
+                # network, not the quota.
+                #
+                # It arrives as a WebSocket close of 1007 "Precondition check
+                # failed" the moment the first turn is sent: the connection
+                # opens, the app says "JARVIS online", and then every turn
+                # dies. The old reading of "1007" was "your API key is
+                # wrong", so the app asked the user to re-enter a perfectly
+                # good key and reconnected into the same broken setup,
+                # forever.
+                #
+                # The first answer is a different MODEL: one that will take
+                # this setup. Only when no model will does the setup itself
+                # get smaller, one optional piece at a time.
+                if _gemini.is_session_setup_refused(err_str):
+                    nxt = _gemini.live_model(require="voice", exclude=live_model)
+                    if nxt and nxt != live_model:
+                        _gemini.note_live_setup_refused(live_model)
+                        self.ui.write_log(
+                            f"SYS: {live_model.split('/')[-1]} would not take this "
+                            f"conversation's setup - switching to {nxt.split('/')[-1]}.")
+                        self._conn_backoff = 0
+                        continue
+                    if self._enhanced_live:
+                        self._enhanced_live = False
+                        self.ui.write_log(
+                            "SYS: The live setup was refused - reconnecting without "
+                            "proactive audio.")
+                        self._conn_backoff = 0
+                        continue
+                    if self._tuned_live:
+                        self._tuned_live = False
+                        self.ui.write_log(
+                            "SYS: The live setup was refused - reconnecting without "
+                            "the turn tuning.")
+                        self._conn_backoff = 0
+                        continue
+                    if self._live_voice:
+                        self._live_voice = False
+                        self.ui.write_log(
+                            "SYS: The live setup was refused - reconnecting without "
+                            "the chosen voice.")
+                        self._conn_backoff = 0
+                        continue
+                    self.ui.write_log(
+                        "ERR: The live service refused this conversation's setup.")
+                    self._conn_backoff = 15
                     continue
 
                 # Turn-taking / media / thinking knobs rejected by the server
@@ -3012,7 +3758,13 @@ class JarvisLive:
                     continue
 
                 # Invalid API key — stop hammering the API, prompt re-configuration
-                if "API key not valid" in err_str or "1007" in err_str:
+                #
+                # The key's own refusal is the message above. This used to
+                # also match a bare "1007", which is the WEBSOCKET's code
+                # for "this session was refused" and has nothing to do with
+                # the key: the app asked a user with a good key to re-enter
+                # it, over and over, for a fault that was in the setup.
+                if _gemini.is_key_error(err_str):
                     self.ui.write_log("ERR: API key invalid — please re-enter your key.")
                     self.ui.set_state("SLEEPING")
                     self.ui.prompt_reconfig()

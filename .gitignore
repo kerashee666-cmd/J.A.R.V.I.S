@@ -22,6 +22,7 @@ memory/long_term.json
 memory/*.db
 memory/routines.json
 memory/tasks/
+memory/context.json
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
@@ -56,3 +57,22 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# ── Runtime state written by the being ───────────────────────────────────────
+# The perception ring buffer, the autonomy ledger, the fail-closed audit log,
+# the kill switch, the clipboard journal and the secrets vault are all created
+# by the app at run time. The vault in particular must never be committed.
+memory/perception.json
+memory/audit.jsonl
+memory/autonomy.json
+memory/kill_switch.json
+memory/secrets.json
+memory/clipboard.json
+
+# ── Local scratch output ─────────────────────────────────────────────────────
+# Face-probe frames, render caches, bench reports and probe scratch files are
+# machine-local artefacts, not sources.
+.presence_probe/
+.presence_render/
+reports/
+tools/_*.json

@@ -82,6 +82,21 @@ wmi;        sys_platform == "win32"
 # screen_agent (to aim without a model call), the WhatsApp pair, and
 # game_updater (Steam's install dialog).
 pywinauto;  sys_platform == "win32"
+# PyWinRT camera capture exposes the RGB and infrared frame sources directly.
+# Its projection packages carry Windows SDK epoch versions, so they have a
+# Python-3.13-compatible lower bound but no arbitrary next-major upper bound.
+winrt-runtime>=4.2.1,<5; sys_platform == "win32"
+winrt-Windows.Foundation>=3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.2.1; sys_platform == "win32"
+winrt-Windows.Devices>=3.2.1; sys_platform == "win32"
+winrt-Windows.Devices.Enumeration>=3.2.1; sys_platform == "win32"
+winrt-Windows.Media>=3.2.1; sys_platform == "win32"
+winrt-Windows.Media.MediaProperties>=3.2.1; sys_platform == "win32"
+winrt-Windows.Media.Capture>=3.2.1; sys_platform == "win32"
+winrt-Windows.Media.Capture.Frames>=3.2.1; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics>=3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=3.2.1; sys_platform == "win32"
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Also try/except-guarded at the point of use. They are declared because a

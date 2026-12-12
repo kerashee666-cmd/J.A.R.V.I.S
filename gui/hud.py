@@ -47,6 +47,80 @@ except Exception:      # pragma: no cover — the classic core still draws
     Reactor3D = None
 
 
+def _human_duration(seconds: float) -> str:
+    """A short duration, shaped the way a person says it: 42s, 12m, 1h 05m."""
+    try:
+        value = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "--"
+    if value < 1.0:
+        return "NOW"
+    if value < 60.0:
+        return str(int(value)) + "s"
+    minutes = int(value // 60)
+    if minutes < 60:
+        return str(minutes) + "m"
+    hours, rest = divmod(minutes, 60)
+    return str(hours) + "h " + str(rest).zfill(2) + "m"
+
+
+def presence_readout(info: dict):
+    """Turn a presence status event into (headline, rows) for the HUD panel.
+
+    Pure on purpose: the wording of the panel is the part most likely to be
+    wrong, and this way it can be checked without a running Qt application.
+    Returns None when there is nothing worth showing.
+    """
+    if not isinstance(info, dict):
+        return None
+    state = str(info.get("state") or "").upper()
+    if not state or state in ("OFF", "STOPPING", "DISABLED"):
+        return None
+    present = info.get("present") is True
+    absence = info.get("absence_seconds")
+    eta = info.get("greeting_eta_seconds")
+
+    if present:
+        headline = "PRESENT"
+    elif state in ("OWNER_ABSENT", "OWNER_OBSCURED"):
+        headline = "AWAY"
+    elif state == "RECOGNIZING":
+        headline = "RECOGNIZING"
+    elif state.startswith("PAUSED"):
+        headline = "PAUSED"
+    elif state == "NO_PERSON":
+        headline = "NO ONE HERE"
+    elif state.startswith("CAMERA"):
+        headline = "NO CAMERA"
+    else:
+        headline = state.replace("_", " ")
+
+    rows: list[tuple[str, str]] = []
+    if present:
+        rows.append(("LAST SEEN", "NOW"))
+    elif isinstance(absence, (int, float)) and not isinstance(absence, bool):
+        rows.append(("AWAY FOR", _human_duration(absence)))
+    if not present and isinstance(eta, (int, float)) and not isinstance(eta, bool):
+        rows.append(("GREETS IN", _human_duration(eta)))
+    if not rows:
+        rows.append(("STATE", state.replace("_", " ")))
+    return headline, rows
+
+
+def presence_colour(state: str):
+    """The colour the presence headline is painted in."""
+    state = str(state or "").upper()
+    if state == "OWNER_PRESENT":
+        return qcol(C.GREEN)
+    if state in ("OWNER_ABSENT", "OWNER_OBSCURED"):
+        return qcol(C.AMB)
+    if state == "RECOGNIZING":
+        return qcol(C.ACC2)
+    if state.startswith("PAUSED"):
+        return qcol(C.TEXT_DIM)
+    return qcol(C.TEXT_MED)
+
+
 class HudCanvas(QWidget):
     def __init__(self, face_path: str, assistant_name: str = "J.A.R.V.I.S", parent=None):
         super().__init__(parent)
@@ -131,6 +205,10 @@ class HudCanvas(QWidget):
         self._motes = [(rnd.random(), rnd.random(), rnd.uniform(0.4, 1.4),
                         rnd.uniform(0.7, 1.9), rnd.uniform(0, 6.3), rnd.random() < 0.3)
                        for _ in range(42)]
+
+        # Local owner presence. None means the presence service has not
+        # reported in yet, and the HUD draws no panel at all.
+        self._presence: dict | None = None
 
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
@@ -485,6 +563,80 @@ class HudCanvas(QWidget):
         """The computer's state for the arcs around the core (the window's
         metrics timer, every 2 s)."""
         self._ro = (max(0.0, min(100.0, float(cpu))), max(0.0, min(100.0, float(mem))), str(net or ""))
+
+    def set_presence(self, payload: dict) -> None:
+        """The owner's presence, for the corner panel.
+
+        Called on the Qt thread with the presence service's status event. The
+        HUD only displays it: every decision about what the state means was
+        made by the service before the event arrived here.
+        """
+        if not isinstance(payload, dict):
+            return
+        self._presence = dict(payload)
+        self.update()
+
+    def _paint_presence(self, p: QPainter, W: int, H: int) -> None:
+        """The owner's presence, in the top-left corner of the HUD.
+
+        Nothing is drawn until the presence service has reported in, so a
+        JARVIS that was never told about the camera shows no panel rather
+        than an empty frame.
+        """
+        info = self._presence or {}
+        readout = presence_readout(info)
+        if readout is None:
+            return
+        headline, rows = readout
+        colour = presence_colour(info.get("state"))
+
+        x0, y0 = 16.0, 14.0
+        pad = 12.0
+        title_h = 15.0
+        line_h = 17.0
+        w = 218.0
+        h = pad * 2 + title_h + line_h * len(rows)
+        rect = QRectF(x0, y0, w, h)
+        p.setPen(QPen(with_alpha(qcol(C.BORDER_B), 0.5), 1))
+        p.setBrush(blend(C.PANEL, 0.72))
+        p.drawPolygon(chamfer(rect, 9.0, corners=("tl", "br")))
+
+        p.setFont(px_font(9, QFont.Weight.DemiBold, spacing=2.4))
+        p.setPen(QPen(with_alpha(qcol(C.TEXT_DIM), 0.95)))
+        p.drawText(
+            QRectF(x0 + pad, y0 + pad - 3, w - pad * 2, title_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "PRESENCE",
+        )
+
+        y = y0 + pad + title_h
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(colour)
+        p.drawEllipse(QPointF(x0 + pad + 4.0, y + line_h / 2.0), 3.5, 3.5)
+        p.setFont(px_font(15, QFont.Weight.DemiBold, spacing=1.8))
+        p.setPen(QPen(colour))
+        p.drawText(
+            QRectF(x0 + pad + 16.0, y, w - pad * 2 - 16.0, line_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            headline,
+        )
+        y += line_h
+        for label, value in rows:
+            p.setFont(px_font(9, QFont.Weight.DemiBold, spacing=1.4))
+            p.setPen(QPen(with_alpha(qcol(C.TEXT_DIM), 0.9)))
+            p.drawText(
+                QRectF(x0 + pad, y, 96.0, line_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+            p.setFont(px_font(11, QFont.Weight.DemiBold, mono=True))
+            p.setPen(QPen(qcol(C.WHITE)))
+            p.drawText(
+                QRectF(x0 + pad + 96.0, y, w - pad * 2 - 96.0, line_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                value,
+            )
+            y += line_h
 
     def set_presentation_mode(self, mode: str) -> None:
         if mode not in ("auto", "reactor", "avatar"):
@@ -1146,5 +1298,7 @@ class HudCanvas(QWidget):
                 w = max(1.5, bw - 2.0)
                 p.fillRect(QRectF(x, wy - hgt, w, hgt), c)
                 p.fillRect(QRectF(x, wy + 1.5, w, hgt * 0.45), blend(c, 0.30))
+
+        self._paint_presence(p, W, H)
 
         p.end()   # end deterministically so the backing store never flushes an active painter

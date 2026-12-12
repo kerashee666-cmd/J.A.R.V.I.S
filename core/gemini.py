@@ -335,14 +335,86 @@ def is_gone_error(err: str) -> bool:
             or "permission" in low or "403" in err)
 
 
-def live_model() -> str:
-    """The Live model to open the conversation with: the first rung that is not
-    resting. If every one is resting the ladder is used from the top anyway —
-    refusing to connect at all is never the better answer."""
+# What each Live model will ACCEPT, measured against this key on this
+# machine (2026-12-12).
+#
+# THE FAILURE THIS TABLE PREVENTS IS INVISIBLE AND VICIOUS
+#     A model that refuses part of the setup does not refuse the CONNECTION.
+#     The socket opens, the app says "JARVIS online", and then every single
+#     turn is answered with a WebSocket close of 1007 "Precondition check
+#     failed". The conversation never starts, the app reconnects into the
+#     same broken setup, and the user is told the model stopped answering.
+#     Measured here: gemini-3.1-flash-live-preview refuses a prebuilt voice,
+#     refuses the v1alpha surface, and refuses the preview tuning knobs. The
+#     native-audio model takes all of them.
+#
+# An unknown model is allowed everything: a model this table has never seen
+# is more likely to be new than to be broken, and the refusal path below
+# catches it if that turns out to be wrong.
+LIVE_MODEL_LIMITS = {
+    "models/gemini-3.1-flash-live-preview": {
+        "api_version": "v1beta",      # v1alpha is refused outright
+        "voice": False,               # a prebuilt voice is refused outright
+        "proactivity": False,          # proactive audio is refused with it
+        "tuning": False,               # the preview turn-tuning knobs too
+    },
+}
+
+# Models that refused the session setup during this run. A setup refusal is
+# a property of the model, not of the key and not of the network, so it does
+# not expire in five minutes like a quota does.
+_setup_refused: set = set()
+
+
+def live_model_limits(model: str) -> dict:
+    """What this Live model accepts. Unknown models are allowed everything."""
+    return dict(LIVE_MODEL_LIMITS.get(str(model or ""), {}))
+
+
+def live_model(require: str = "", exclude: str = "") -> str:
+    """The Live model to open the conversation with.
+
+    `require` names a capability the conversation cannot do without - "voice"
+    today, because the chosen voice is a SETTING, and losing it silently is
+    a downgrade the user would notice and not understand. A model that
+    cannot do it is passed over while one that can is available; if none
+    can, the first model that is not resting is taken and the caller adapts
+    the setup to what it CAN do.
+    """
     for m in LIVE_MODELS:
-        if not _cooling(m):
+        if m == exclude or _cooling(m) or m in _setup_refused:
+            continue
+        if require and not live_model_limits(m).get(require, True):
+            continue
+        return m
+    for m in LIVE_MODELS:
+        if m != exclude and not _cooling(m) and m not in _setup_refused:
             return m
     return LIVE_MODELS[0]
+
+
+def is_session_setup_refused(err: str) -> bool:
+    """Did the server refuse the SESSION SETUP?
+
+    A WebSocket close of 1007 is "invalid frame payload data" to the
+    WebSocket layer and "Precondition check failed" to the API: the session
+    was opened and then refused. It is NOT a key error and NOT a quota
+    error, and reading it as either one costs the user a working key or a
+    working model.
+    """
+    low = str(err or "").lower()
+    if is_key_error(low):
+        return False
+    return ("1007" in low or "precondition check failed" in low
+            or "invalid frame payload" in low)
+
+
+def note_live_setup_refused(model: str) -> bool:
+    """Record that a model refused the session setup."""
+    _setup_refused.add(str(model or ""))
+    print(f"[Gemini] Live model {model} refused the session setup - "
+          f"setting it aside for this run.")
+    return True
 
 
 def note_live_failure(model: str, err: str) -> bool:
@@ -414,10 +486,15 @@ class _Reply:
     """What a Live turn hands back, shaped like the REST response's `.text` so
     every existing call site keeps working unchanged."""
 
-    __slots__ = ("text",)
+    __slots__ = ("text", "source")
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, source: str = "provider"):
         self.text = text
+        # Which rung answered. A caller that needs to know whether the
+        # service IT chose was used - rather than the fallback behind it -
+        # reads this. "live" for a throwaway Live session, "provider" for
+        # an OpenAI-compatible endpoint.
+        self.source = source
 
 
 def _live_model() -> str:
@@ -594,7 +671,7 @@ def _live_call(contents, config, timeout_ms: int, key: str):
     if "error" in box:
         raise box["error"]
     text = box.get("text")
-    return _Reply(text) if text else None
+    return _Reply(text, "live") if text else None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -698,7 +775,13 @@ def _provider_call(model: str, contents, config, timeout_ms: int):
     cfg = get_provider_config(pid)
     missing = registry.missing_fields(pid, cfg)
     if missing:
-        raise RuntimeError(f"404 not configured: {', '.join(missing)}")
+        # Not a 404 and not a 403, on purpose. A provider that has not
+        # been given its key yet is a setting the owner can fill in at
+        # any moment - and the 404 and 403 branches of the ladder rest
+        # a rung for SIX HOURS. Resting it here meant that typing the
+        # key into the panel did nothing until the app was restarted,
+        # because the provider was already asleep.
+        raise RuntimeError(f"not configured: {', '.join(missing)}")
 
     llm = registry.build(pid, cfg)
     messages, temperature = _to_openai_messages(contents, config)
@@ -708,7 +791,7 @@ def _provider_call(model: str, contents, config, timeout_ms: int):
         temperature=temperature)
     if not (text_out or "").strip():
         raise RuntimeError("the provider returned an empty answer")
-    return _Reply(text_out)
+    return _Reply(text_out, "provider")
 
 
 def call(contents, tier: str = FAST, config=None,

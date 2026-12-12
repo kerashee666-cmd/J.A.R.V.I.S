@@ -1,5 +1,6 @@
 import functools
 import json
+import math
 import os
 import sys
 import threading
@@ -141,6 +142,54 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
     _write_config(data)
 
 
+# ── Obsidian knowledge integration ──────────────────────────────────────
+OBSIDIAN_CONFIG_NAMESPACE = "obsidian"
+
+
+def get_obsidian_config() -> dict:
+    """Obsidian settings, with the API key returned as a protected string."""
+    cfg = get_plugin_config(OBSIDIAN_CONFIG_NAMESPACE)
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "base_url": str(cfg.get("base_url") or "https://127.0.0.1:27124"),
+        "api_key": str(cfg.get("api_key") or ""),
+        "vault_name": str(cfg.get("vault_name") or ""),
+        "vault_path": str(cfg.get("vault_path") or ""),
+        "daily_folder": str(cfg.get("daily_folder") or "JARVIS-KNOWLEDGE/01-MEMORY/Daily"),
+        "knowledge_folder": str(cfg.get("knowledge_folder") or "JARVIS-KNOWLEDGE"),
+        "auto_note": bool(cfg.get("auto_note", False)),
+        "verify_tls": bool(cfg.get("verify_tls", False)),
+    }
+
+
+@_locked
+def save_obsidian_config(values: dict) -> dict:
+    """Safely merge Obsidian settings and protect a newly supplied API key."""
+    if not isinstance(values, dict):
+        raise ValueError("Obsidian settings must be a dictionary")
+    values = dict(values)
+    if "api_key" in values:
+        from core.secretstore import protect
+        api_key = str(values.get("api_key") or "").strip()
+        values["api_key"] = protect(api_key, "obsidian_api_key")
+    if "enabled" in values:
+        values["enabled"] = bool(values["enabled"])
+    if "verify_tls" in values:
+        values["verify_tls"] = bool(values["verify_tls"])
+    if "auto_note" in values:
+        values["auto_note"] = bool(values["auto_note"])
+    save_plugin_config(OBSIDIAN_CONFIG_NAMESPACE, values)
+    return get_obsidian_config()
+
+
+def reveal_obsidian_api_key(stored: str = "") -> str:
+    """Return the API key usable by the local client; never expose it in logs."""
+    from core.secretstore import reveal
+    if not stored:
+        stored = get_obsidian_config().get("api_key") or ""
+    return reveal(stored, "obsidian_api_key")
+
+
 # ── Assistant voice ──────────────────────────────────────────────────────────
 # Gemini Live prebuilt voices. Names are proper nouns — identical in every
 # language, so this list is safe to show verbatim in any locale.
@@ -176,6 +225,24 @@ def save_wake_word_enabled(enabled: bool) -> None:
     ensure_config_dir()
     data = _read_for_write()
     data["wake_word_enabled"] = bool(enabled)
+    _write_config(data)
+
+
+def get_face_owner_only() -> bool:
+    """Whether the microphone answers only while the owner's face is seen.
+
+    Off by default. It reads the same local face check the presence panel and
+    Face Lock use (core/facegate), so switching it on cannot make the camera
+    open by itself — monitoring and enrolment stay the owner's choice.
+    """
+    return bool(load_api_keys().get("face_owner_only", False))
+
+
+@_locked
+def save_face_owner_only(enabled: bool) -> None:
+    ensure_config_dir()
+    data = _read_for_write()
+    data["face_owner_only"] = bool(enabled)
     _write_config(data)
 
 
@@ -745,3 +812,148 @@ def save_spatial_layout(layout: dict) -> None:
     if len(encoded.encode("utf-8")) > 1_000_000:
         raise ValueError("spatial layout exceeds the 1 MB limit")
     _save_flag("spatial_layout", detached)
+
+
+# ── Local owner-presence preferences ────────────────────────────────────────
+
+def get_presence_settings() -> dict:
+    """Return local presence preferences; monitoring is deliberately opt-in."""
+    raw = load_api_keys().get("presence_settings")
+    raw = raw if isinstance(raw, dict) else {}
+    cooldown = raw.get("greeting_cooldown_seconds", 1200)
+    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+        cooldown = 1200
+    min_absence = raw.get("min_absence_for_greeting_seconds", 300)
+    if type(min_absence) is not int or not 0 <= min_absence <= 86400:
+        min_absence = 300
+    grace = raw.get("absence_grace_seconds", 60)
+    if type(grace) is not int or not 0 <= grace <= 3600:
+        grace = 60
+    quiet = raw.get("quiet_hours")
+    quiet = quiet if isinstance(quiet, dict) else {}
+    return {
+        "monitor_enabled": raw.get("monitor_enabled", False) is True,
+        "greetings_enabled": raw.get("greetings_enabled", True) is True,
+        "greeting_cooldown_seconds": cooldown,
+        "min_absence_for_greeting_seconds": min_absence,
+        "absence_grace_seconds": grace,
+        "quiet_hours": {
+            "enabled": quiet.get("enabled", False) is True,
+            "start": quiet.get("start", "22:00")
+            if _valid_clock_time(quiet.get("start", "22:00")) else "22:00",
+            "end": quiet.get("end", "08:00")
+            if _valid_clock_time(quiet.get("end", "08:00")) else "08:00",
+        },
+    }
+
+
+_VALID_IR_MODES = ("on_demand", "low_light_only", "disabled")
+
+
+def get_presence_ir_mode() -> str:
+    """Return configured IR burst policy: on_demand, low_light_only, or disabled."""
+    raw = load_api_keys().get("presence_settings")
+    if isinstance(raw, dict):
+        mode = raw.get("ir_mode")
+        if isinstance(mode, str) and mode in _VALID_IR_MODES:
+            return mode
+    return "on_demand"
+
+
+@_locked
+def save_presence_settings(*, monitor_enabled: bool | None = None,
+                           greetings_enabled: bool | None = None,
+                           greeting_cooldown_seconds: int | None = None,
+                           min_absence_for_greeting_seconds: int | None = None,
+                           absence_grace_seconds: int | None = None,
+                           quiet_hours_enabled: bool | None = None,
+                           quiet_hours_start: str | None = None,
+                           quiet_hours_end: str | None = None,
+                           ir_mode: str | None = None) -> None:
+    data = _read_for_write()
+    current = data.get("presence_settings")
+    current = dict(current) if isinstance(current, dict) else {}
+    if monitor_enabled is not None:
+        current["monitor_enabled"] = bool(monitor_enabled)
+    if greetings_enabled is not None:
+        current["greetings_enabled"] = bool(greetings_enabled)
+    if greeting_cooldown_seconds is not None:
+        if (
+            type(greeting_cooldown_seconds) is not int
+            or not 0 <= greeting_cooldown_seconds <= 86400
+        ):
+            raise ValueError("greeting cooldown must be between 0 and 86400 seconds")
+        current["greeting_cooldown_seconds"] = greeting_cooldown_seconds
+    if min_absence_for_greeting_seconds is not None:
+        if (
+            type(min_absence_for_greeting_seconds) is not int
+            or not 0 <= min_absence_for_greeting_seconds <= 86400
+        ):
+            raise ValueError("minimum absence must be between 0 and 86400 seconds")
+        current["min_absence_for_greeting_seconds"] = min_absence_for_greeting_seconds
+    if absence_grace_seconds is not None:
+        if (
+            type(absence_grace_seconds) is not int
+            or not 0 <= absence_grace_seconds <= 3600
+        ):
+            raise ValueError("absence grace must be between 0 and 3600 seconds")
+        current["absence_grace_seconds"] = absence_grace_seconds
+    if ir_mode is not None:
+        if not isinstance(ir_mode, str) or ir_mode not in _VALID_IR_MODES:
+            raise ValueError("ir_mode must be 'on_demand', 'low_light_only', or 'disabled'")
+        current["ir_mode"] = ir_mode
+    quiet = current.get("quiet_hours")
+    quiet = dict(quiet) if isinstance(quiet, dict) else {}
+    if quiet_hours_enabled is not None:
+        quiet["enabled"] = bool(quiet_hours_enabled)
+    if quiet_hours_start is not None:
+        if not _valid_clock_time(quiet_hours_start):
+            raise ValueError("quiet-hours start must use HH:MM")
+        quiet["start"] = quiet_hours_start
+    if quiet_hours_end is not None:
+        if not _valid_clock_time(quiet_hours_end):
+            raise ValueError("quiet-hours end must use HH:MM")
+        quiet["end"] = quiet_hours_end
+    if quiet or any(value is not None for value in (
+        quiet_hours_enabled, quiet_hours_start, quiet_hours_end,
+    )):
+        current["quiet_hours"] = quiet
+    data["presence_settings"] = current
+    _write_config(data)
+
+
+def _valid_clock_time(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
+        return False
+    try:
+        hour, minute = int(value[:2]), int(value[3:])
+    except ValueError:
+        return False
+    return 0 <= hour <= 23 and 0 <= minute <= 59
+
+
+def get_presence_greeting_state() -> dict:
+    """Read the minimal cooldown metadata used to suppress repeat greetings."""
+    raw = load_api_keys().get("presence_greeting")
+    if not isinstance(raw, dict):
+        return {"timestamp": 0.0, "text": ""}
+    try:
+        timestamp = float(raw.get("timestamp", 0.0))
+    except (TypeError, ValueError):
+        timestamp = 0.0
+    if not math.isfinite(timestamp) or timestamp < 0:
+        timestamp = 0.0
+    text = raw.get("text", "")
+    return {
+        "timestamp": timestamp,
+        "text": text[:240] if isinstance(text, str) else "",
+    }
+
+
+@_locked
+def save_presence_greeting_state(timestamp: float, text: str) -> None:
+    timestamp = float(timestamp)
+    if not math.isfinite(timestamp) or timestamp < 0:
+        raise ValueError("greeting timestamp must be finite and non-negative")
+    clean_text = str(text or "").strip()[:240]
+    _patch_config(presence_greeting={"timestamp": timestamp, "text": clean_text})

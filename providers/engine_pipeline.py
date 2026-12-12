@@ -221,7 +221,52 @@ class PipelineEngine:
     # ── history ──────────────────────────────────────────────────────────────
     def _messages(self) -> list[dict]:
         msgs = [{"role": "system", "content": self._system}] if self._system else []
-        return msgs + self._trimmed()
+        msgs = msgs + self._trimmed()
+        return self._with_situation(msgs)
+
+    def _with_situation(self, msgs: list[dict]) -> list[dict]:
+        """Put the situation line at the END of this request.
+
+        The messages are a fresh list built for one request, but the dicts
+        inside it are the HISTORY's own objects — so the line is added as a
+        new message rather than by editing one. That is what keeps it out of
+        the history: it is a fact about the moment, not something that was
+        said, and next turn's reading of the screen replaces it.
+        """
+        line = self._situation()
+        if not line:
+            return msgs
+        out = list(msgs)
+        # Attached to the last user turn, so it reads as context on what was
+        # just asked rather than as a new request of its own.
+        for i in range(len(out) - 1, -1, -1):
+            if out[i].get("role") == "user":
+                out[i] = dict(out[i])
+                out[i]["content"] = (str(out[i].get("content") or "")
+                                     + "\n\n[SITUATION] " + line)
+                return out
+        out.append({"role": "user", "content": "[SITUATION] " + line})
+        return out
+
+    def _situation(self) -> str:
+        """What is going on right now, as one line, for THIS request.
+
+        core/situation.py exists for exactly this and nothing was ever
+        registered with it, so the model could not tell which window was in
+        front and "the project" had no referent.
+
+        It rides at the END of the request and is never kept in the history:
+        it is a fact about the moment, not something that was said. A stale
+        "the window in front is X" from ten turns ago would be worse than
+        none, so it is re-read for every request.
+        """
+        try:
+            from core import situation
+            lines = situation.lines()
+        except Exception as e:
+            print(f"[Situation] {type(e).__name__}: {e}")
+            return ""
+        return " ".join(lines)
 
     def _trimmed(self) -> list[dict]:
         """The tail of the conversation that fits the budget.

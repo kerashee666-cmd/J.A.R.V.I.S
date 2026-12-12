@@ -11,6 +11,7 @@ except ImportError:
     _SEND2TRASH = False
 
 from core.undo import push_undo
+from core import context
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -195,6 +196,77 @@ def _safe_trash(target: Path) -> str:
     return f"Moved to Trash: {target.name}"
 
 
+def _note_touched(target: Path, kind: str = "file") -> None:
+    """Record the path in the recency store, so "the project" has a referent.
+
+    The store holds PATHS only, never contents - it is a note of where things
+    are, not a copy of what is in them. The parent folder is noted as well,
+    because what the user means by "the project" is usually the folder, not
+    the one file inside it that happened to be opened last.
+
+    A failure here is never allowed to fail the file operation: the file was
+    written either way, and a missing note is a smaller problem than a lost
+    write.
+    """
+    try:
+        p = Path(target).resolve()
+        context.note_touched(str(p), kind=kind)
+        if kind == "file" and p.parent and p.parent != p:
+            context.note_touched(str(p.parent), kind="folder")
+    except Exception as e:
+        print(f"[file] could not note {target}: {e}")
+
+
+def _protected_message(target: Path) -> str:
+    """Is this a file the assistant's own tools must not change?
+
+    The audit log, the kill switch, the safety code and the user's keys are
+    what decide what the assistant may do. A model that can edit those can
+    edit the rules that govern it, so the file actions refuse them. The
+    refusal is in code, and no argument turns it off.
+    """
+    try:
+        from core import safety
+        if safety.is_protected_path(target):
+            return (f"Access denied: {target} — that file governs the "
+                    f"assistant's own safety rules, and the assistant's own "
+                    f"tools may not change it.")
+    except Exception:
+        pass
+    return ""
+
+
+def _forget_touched(target: Path) -> None:
+    """Drop a path from the recency store - it is gone, or it moved away."""
+    try:
+        context.forget(str(Path(target).resolve()))
+    except Exception:
+        pass
+
+
+def resolve_reference(text: str) -> str:
+    """Turn a description into a real path: "the physics project" -> the folder.
+
+    The recency store is the only thing that knows which folder was called
+    'physics'. One clear answer is returned. Two plausible answers are a
+    QUESTION for the user, not a guess - guessing between them is how the
+    assistant opens the wrong folder and says it opened the right one.
+    """
+    try:
+        result = context.resolve(text or "")
+    except Exception as e:
+        return f"Could not resolve '{text}': {e}"
+    candidates = result.get("candidates") or []
+    if not candidates:
+        return (f"Nothing I have touched recently looks like '{text}'. "
+                f"Give me the path and I will use it.")
+    if not result.get("found"):
+        names = "; ".join(str(c.get("path") or "") for c in candidates[:4])
+        return (f"'{text}' could be more than one thing: {names}. "
+                f"Which one did you mean?")
+    return f"'{text}' is {result.get('best') or ''}"
+
+
 def list_files(path: str = "desktop", show_hidden: bool = False) -> str:
     try:
         target = _resolve_path(path)
@@ -232,6 +304,9 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        blocked = _protected_message(target)
+        if blocked:
+            return blocked
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
         previous = None
@@ -243,6 +318,7 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
         target.write_text(content, encoding="utf-8")
         push_undo(f"created {target.name}",
                   _undo_write(target, previous) if existed else _undo_create(target))
+        _note_touched(target)
         return f"File created: {target.name}"
     except Exception as e:
         return f"Could not create file: {e}"
@@ -254,6 +330,9 @@ def create_folder(path: str, name: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        blocked = _protected_message(target)
+        if blocked:
+            return blocked
         already = target.exists()
         target.mkdir(parents=True, exist_ok=True)
         # Only offer to undo a folder we actually made. "mkdir -p" on something
@@ -261,6 +340,7 @@ def create_folder(path: str, name: str = "") -> str:
         # directory the user has had for years.
         if not already:
             push_undo(f"created folder {target.name}", _undo_create(target))
+        _note_touched(target, kind="folder")
         return f"Folder created: {target.name}"
     except Exception as e:
         return f"Could not create folder: {e}"
@@ -274,6 +354,9 @@ def delete_file(path: str, name: str = "") -> str:
             return f"Access denied: {target}"
         if not target.exists():
             return f"Not found: {target.name}"
+        blocked = _protected_message(target)
+        if blocked:
+            return blocked
 
         # Safe-directory check — protect critical user folders
         protected = {
@@ -288,6 +371,7 @@ def delete_file(path: str, name: str = "") -> str:
         if result.startswith("Moved to Trash"):
             push_undo(f"deleted {original.name}",
                       lambda p=original: _restore_from_trash(p))
+            _forget_touched(original)
         return result
 
     except PermissionError:
@@ -310,6 +394,9 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Access denied (source): {src}"
         if not _is_safe_path(dst):
             return f"Access denied (destination): {dst}"
+        blocked = _protected_message(src) or _protected_message(dst)
+        if blocked:
+            return blocked
 
         if dst.is_dir():
             dst = dst / src.name
@@ -319,6 +406,8 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         shutil.move(str(src), str(dst))
         push_undo(f"moved {origin.name} to {dst.parent.name}/",
                   _undo_move(origin, dst.resolve()))
+        _forget_touched(origin)
+        _note_touched(dst)
         return f"Moved: {src.name} → {dst.parent.name}/"
 
     except Exception as e:
@@ -339,6 +428,9 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Access denied (source): {src}"
         if not _is_safe_path(dst):
             return f"Access denied (destination): {dst}"
+        blocked = _protected_message(src) or _protected_message(dst)
+        if blocked:
+            return blocked
 
         if dst.is_dir():
             dst = dst / src.name
@@ -361,6 +453,7 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
                 _copy.unlink()
             return f"Removed the copy in {_copy.parent.name}/."
         push_undo(f"copied {src.name} to {dst.parent.name}/", _undo_copy)
+        _note_touched(dst)
 
         return f"Copied: {src.name} → {dst.parent.name}/"
 
@@ -376,6 +469,9 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
             return f"Access denied: {target}"
         if not target.exists():
             return f"Not found: {target.name}"
+        blocked = _protected_message(target)
+        if blocked:
+            return blocked
         if not new_name:
             return "No new name provided."
 
@@ -387,6 +483,8 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
         target.rename(new_path)
         push_undo(f"renamed {old_path.name} to {new_name}",
                   _undo_move(old_path, new_path.resolve()))
+        _forget_touched(old_path)
+        _note_touched(new_path)
         return f"Renamed: {target.name} → {new_name}"
 
     except Exception as e:
@@ -407,6 +505,7 @@ def read_file(path: str, name: str = "", max_chars: int = 4000) -> str:
         content = target.read_text(encoding="utf-8", errors="ignore")
         if len(content) > max_chars:
             content = content[:max_chars] + f"\n\n[Truncated — {len(content)} total chars]"
+        _note_touched(target)
         return content
 
     except Exception as e:
@@ -420,6 +519,9 @@ def write_file(path: str, name: str = "", content: str = "",
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        blocked = _protected_message(target)
+        if blocked:
+            return blocked
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # Snapshot before writing. None means "did not exist", which is a
@@ -438,6 +540,7 @@ def write_file(path: str, name: str = "", content: str = "",
         mode = "a" if append else "w"
         with open(target, mode, encoding="utf-8") as f:
             f.write(content)
+        _note_touched(target)
 
         action = "Appended to" if append else "Written to"
         if undoable:
@@ -576,6 +679,10 @@ def organize_desktop() -> str:
                 skipped.append(item.name)
                 continue
 
+            # Deliberately NOT noted in the recency store: a desktop
+            # sweep touches every file on the desktop, and fifty photos would
+            # push the file the user actually works on out of the list. What
+            # was open stays the answer.
             origin = item.resolve()
             shutil.move(str(item), str(new_path))
             journal.append((origin, new_path.resolve()))
@@ -663,6 +770,9 @@ def file_controller(
         if action == "list":
             return list_files(path)
 
+        elif action == "resolve":
+            return resolve_reference(name or path)
+
         elif action == "create_file":
             return create_file(path, name=name, content=params.get("content", ""))
 
@@ -724,13 +834,13 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage. 'resolve' turns a described thing ('the physics project') into a real path, using what has been touched recently.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
+                "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | resolve | find | largest | disk_usage | organize_desktop | info"
             },
             "path": {
                 "type": "STRING",
